@@ -563,7 +563,7 @@ class LivePaperCapture:
         # Low-conviction setups (Tier C) are locked out if ANY setup stopped out in that direction.
         # Phase 1 Tier 2 Invariant: On confirmed Institutional Ignition Bars (Range >= 1.85x ATR, CLV >= 0.70),
         # permit exactly ONE secondary re-entry in Tier C paper sandbox for empirical tracking.
-        is_ignition = bool(refined_signal.get("is_ignition_bar") or refined_signal.get("has_range_expansion")) if refined_signal else False
+        is_ignition = bool(refined_signal.get("is_ignition_bar")) if refined_signal else False
         reentry_count = getattr(self, "_today_reentry_counts", {}).get(key, 0)
         if is_ignition and candidate_tier in ("C", "D") and reentry_count < 1:
             return False

@@ -517,7 +517,11 @@ class CreditSpreadStrategy:
             effective_min_pct = 0.12   # 2-3 DTE: meaningful premium, justify overnight risk
         else:
             effective_min_pct = self.min_credit_pct  # 4+: full requirement
-        min_required_credit = round(strike_width * effective_min_pct, 2)
+        # Anchor credit hurdle to planned spread width so outer-wing hedge fallback
+        # doesn't artificially inflate the required credit when the primary strike is unlisted.
+        planned_width = float(self.hedge_otm_steps * interval)
+        credit_hurdle_width = min(float(strike_width), planned_width) if planned_width > 0 else float(strike_width)
+        min_required_credit = round(credit_hurdle_width * effective_min_pct, 2)
 
         # Statutory Fee Hurdle Floor (GEMINI.md Rule 2 & 2026 Audit):
         # A 2-leg credit spread incurs 4 completed orders across entry and exit (~Rs 115-125 in statutory costs).

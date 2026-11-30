@@ -158,8 +158,8 @@ class TestIgnitionLockoutReset:
         # Simulate stop-out recorded on NIFTY BANK BUY_CE
         capture._today_stopped_out_symbol_directions.add(("NIFTY BANK", "BUY_CE"))
 
-        # Normal signal without ignition is locked out
-        normal_sig = {"symbol": "NIFTY BANK", "action": "BUY_CE", "tier": "C", "is_ignition_bar": False}
+        # Normal signal without ignition is locked out (even if generic has_range_expansion is True)
+        normal_sig = {"symbol": "NIFTY BANK", "action": "BUY_CE", "tier": "C", "is_ignition_bar": False, "has_range_expansion": True}
         assert capture.is_direction_stopped_out("NIFTY BANK", refined_signal=normal_sig, tier="C") is True
 
         # Signal with ignition bar permits 1 re-entry

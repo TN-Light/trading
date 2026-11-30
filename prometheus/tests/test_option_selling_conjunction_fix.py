@@ -175,3 +175,50 @@ def test_post_1415_allows_credit_spread_but_blocks_option_buying():
     p._credit_spread_strategy.evaluate_spread.assert_called_once()
     assert sig is not None
     assert sig["strategy_type"] == "credit_spread"
+
+
+def test_hedge_fallback_widening_does_not_inflate_credit_hurdle():
+    """Verify fallback outer hedge (200-pt width) anchors credit hurdle to planned 150-pt width."""
+    class MissingPrimaryHedgeChain:
+        def __init__(self):
+            self.short_strike = None
+
+        def get_real_premium(self, symbol, strike, opt_str, expiry="", spot_price=0.0):
+            if self.short_strike is None:
+                self.short_strike = strike
+                return {"ltp": 25.95, "tradingsymbol": f"NIFTY{int(strike)}{opt_str}", "oi": 100000}
+            if strike == self.short_strike:
+                return {"ltp": 25.95, "tradingsymbol": f"NIFTY{int(strike)}{opt_str}", "oi": 100000}
+            diff = abs(strike - self.short_strike)
+            if diff == 150:  # planned 3-step (150-pt) hedge missing
+                return None
+            if diff == 200:  # fallback 4-step (200-pt) outer hedge -> net credit = 25.95 - 8.50 = 17.45
+                return {"ltp": 8.50, "tradingsymbol": f"NIFTY{int(strike)}{opt_str}", "oi": 50000}
+            return None
+
+        def get_option_chain(self, symbol, spot_price=0.0, expiry_date=""):
+            return pd.DataFrame()
+
+    strat = CreditSpreadStrategy(
+        require_macro_trend=True,
+        require_long_gamma=False,
+        min_credit_pct=0.10,
+        max_days_to_expiry=3,
+    )
+    df_15m = _create_sideways_15m_df(25000.0)
+    df_1h_neutral = _create_neutral_1h_df(25000.0)
+    today_d = df_15m.iloc[-1]["timestamp"].date()
+    expiry_1dte = today_d + timedelta(days=1)
+
+    with patch("prometheus.strategies.credit_spread.get_expiry_date", return_value=expiry_1dte):
+        sig = strat.evaluate_spread(
+            df_15m,
+            symbol="NIFTY 50",
+            option_chain=MissingPrimaryHedgeChain(),
+            df_1h=df_1h_neutral,
+            net_gex=0.0,
+        )
+    # 17.45 >= 15.00 (10% of planned 150 width) -> must be ACCEPTED instead of inflated to 20.00!
+    assert sig is not None
+    assert sig["net_credit"] == 17.45
+    assert sig["strike_width"] == 200.0
