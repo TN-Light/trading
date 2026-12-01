@@ -5763,6 +5763,9 @@ class Prometheus:
                 # ── AFTER HOURS: daily summary + slow sleep ──
                 if current_time >= dtime(16, 0):
                     if not _did_send_daily_summary:
+                        pc_eod = getattr(self, "paper_capture", None) or getattr(self, "_paper_capture", None)
+                        if pc_eod and hasattr(pc_eod, "finalize_post_exit_session"):
+                            pc_eod.finalize_post_exit_session()
                         self._send_daily_summary()
                         _did_send_daily_summary = True
                     self.dashboard.show_status_line(
@@ -6360,6 +6363,9 @@ class Prometheus:
                 # ── AFTER HOURS: daily summary + slow sleep ──
                 if current_time >= dtime(16, 0):
                     if not _did_send_daily_summary:
+                        pc_eod = getattr(self, "paper_capture", None) or getattr(self, "_paper_capture", None)
+                        if pc_eod and hasattr(pc_eod, "finalize_post_exit_session"):
+                            pc_eod.finalize_post_exit_session()
                         self._send_daily_summary()
                         _did_send_daily_summary = True
                         self._set_daily_state("live_did_send_daily_summary", _did_send_daily_summary)
@@ -8561,6 +8567,15 @@ class Prometheus:
         test_start = str(data_test["timestamp"].iloc[0])[:10]
         test_end = str(data_test["timestamp"].iloc[-1])[:10]
 
+        # Prevent future-regime lookahead: IS only sees daily bars on/before train_end
+        data_daily_train = data_daily
+        if data_daily is not None and not data_daily.empty and "timestamp" in data_daily.columns:
+            train_end_dt = pd.to_datetime(train_end) + pd.Timedelta(days=1)
+            daily_ts = pd.to_datetime(data_daily["timestamp"], errors="coerce")
+            if getattr(daily_ts.dt, "tz", None) is not None:
+                daily_ts = daily_ts.dt.tz_localize(None)
+            data_daily_train = data_daily[daily_ts < train_end_dt].copy().reset_index(drop=True)
+
         logger.info(f"Train: {train_start} to {train_end} ({len(data_train)} bars)")
         logger.info(f"Test:  {test_start} to {test_end} ({len(data_test)} bars)")
 
@@ -8575,7 +8590,7 @@ class Prometheus:
         print(f"\n--- IN-SAMPLE (Train: {train_start} to {train_end}) ---")
         result_is, engine_is = self._run_intraday_backtest_on_slice(
             data_slice=data_train,
-            data_daily=data_daily,
+            data_daily=data_daily_train,
             symbol=symbol,
             bar_interval=bar_interval,
             strategy_name="intraday_IS",

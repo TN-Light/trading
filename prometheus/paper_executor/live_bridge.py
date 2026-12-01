@@ -244,6 +244,8 @@ class CaptureConfig:
     default_max_bars_swing: int = 96
     cost_per_side_bps: float = 1.0
     slippage_bps: int = 15
+    block_correlated_duplicate_entries: bool = True
+    min_option_buying_score: float = 0.0
 
     @classmethod
     def from_settings(cls, settings: Optional[dict] = None) -> "CaptureConfig":
@@ -261,6 +263,8 @@ class CaptureConfig:
             default_max_bars_swing=int(pcfg.get("default_max_bars_swing", 96)),
             cost_per_side_bps=float(pcfg.get("cost_per_side_bps", 1.0)),
             slippage_bps=int(pcfg.get("slippage_bps", 15)),
+            block_correlated_duplicate_entries=bool(pcfg.get("block_correlated_duplicate_entries", True)),
+            min_option_buying_score=float(pcfg.get("min_option_buying_score", 6.5)),
         )
 
 
@@ -314,6 +318,7 @@ class LivePaperCapture:
         self._on_close_listeners = []
         self._today_closed_instruments = set()
         self._today_stopped_out_symbol_directions = StoppedOutDirectionsDict()
+        self._today_stopped_out_scores: dict = {}
         self._today_reentry_counts = {}
 
         # Construct the recorder (CSV+SQLite) directory-safe.
@@ -459,14 +464,25 @@ class LivePaperCapture:
         sig_symbol = notif.symbol or refined_signal.get("symbol", "")
         sig_direction = self._get_signal_trade_type(refined_signal, notif)
         sig_tier = refined_signal.get("tier") or getattr(notif, "tier", "C")
+        is_spread = "/" in (notif.instrument or "") or "SPREAD" in getattr(notif, "strategy", "").upper()
+
+        # Empirical Score Gate for Directional Option Buying (N=6 Clean-Room: 0% WR -Rs 5,815.56)
+        min_ob_score = float(getattr(self.config, "min_option_buying_score", 0.0) or 0.0)
+        sig_score = float(refined_signal.get("signal_score", refined_signal.get("edge_score", 0.0)) or 0.0)
+        if not is_spread and min_ob_score > 0.0 and 0.0 < sig_score < min_ob_score:
+            logger.info(
+                f"[PaperCapture] Skipping speculative {sig_symbol} {sig_direction}: "
+                f"signal_score={sig_score:.1f} < min_option_buying_score={min_ob_score:.1f}"
+            )
+            return None
+
         if self.is_direction_stopped_out(sig_symbol, refined_signal=refined_signal, tier=sig_tier):
             logger.info(
                 f"Skipping re-entry on {sig_symbol} ({sig_direction}, Tier {sig_tier}): already suffered an intraday stop-out today"
             )
             return None
 
-        # Anti-Overtrading Guard: Never open concurrent duplicate positions on the same symbol
-        is_spread = "/" in (notif.instrument or "") or "SPREAD" in getattr(notif, "strategy", "").upper()
+        # Anti-Overtrading Guard: Never open concurrent duplicate or correlated unhedged positions
         if notif.instrument and notif.instrument in self._today_closed_instruments:
             logger.info(
                 f"[PaperCapture] Skipping re-entry of {notif.instrument} on {notif.symbol} "
@@ -474,6 +490,8 @@ class LivePaperCapture:
             )
             return None
 
+        _correlated_indices = {"NIFTY 50", "SENSEX", "NIFTY BANK", "NIFTY FIN SERVICE"}
+        block_corr = bool(getattr(self.config, "block_correlated_duplicate_entries", True))
         for open_pos in self._engine.tracker.open_positions.values():
             if open_pos.symbol == notif.symbol:
                 if is_spread and ("/" in (open_pos.instrument or "") or "SPREAD" in getattr(open_pos, "strategy", "").upper()):
@@ -485,6 +503,21 @@ class LivePaperCapture:
                         f"active trade ({open_pos.trade_id} {open_pos.instrument}) is already open"
                     )
                     return None
+            elif (
+                block_corr
+                and not is_spread
+                and notif.symbol in _correlated_indices
+                and open_pos.symbol in _correlated_indices
+                and "/" not in (open_pos.instrument or "")
+                and "SPREAD" not in getattr(open_pos, "strategy", "").upper()
+                and open_pos.direction == notif.direction
+                and not getattr(open_pos, "breakeven_set", False)
+            ):
+                logger.info(
+                    f"[PaperCapture] Skipping correlated duplicate {notif.symbol} {notif.direction.value}: "
+                    f"{open_pos.symbol} ({open_pos.trade_id}) already open in same direction before breakeven"
+                )
+                return None
 
         try:
             trade_id = self._engine.process_new_signal(notif)
@@ -559,6 +592,20 @@ class LivePaperCapture:
         # Low-conviction experimental paper setups (Tier C) NEVER veto Tier S or Tier B.
         if candidate_tier in ("S", "B"):
             return ("S" in stopped_tiers) or ("B" in stopped_tiers)
+
+        # High-conviction setups demoted to Tier C due to GEX/microstructure (Score >= 8.0)
+        # must NOT be blocked solely by speculative low-conviction morning probes (Score < 6.5).
+        candidate_score = float(
+            (refined_signal.get("signal_score", refined_signal.get("edge_score", 0.0)) if refined_signal else 0.0) or 0.0
+        )
+        max_stopped_score = self._today_stopped_out_scores.get(key)
+        if (
+            candidate_tier == "C"
+            and candidate_score >= 8.0
+            and ("S" not in stopped_tiers and "B" not in stopped_tiers)
+            and (max_stopped_score is not None and 0.0 < max_stopped_score < 6.5)
+        ):
+            return False
 
         # Low-conviction setups (Tier C) are locked out if ANY setup stopped out in that direction.
         # Phase 1 Tier 2 Invariant: On confirmed Institutional Ignition Bars (Range >= 1.85x ATR, CLV >= 0.70),
@@ -985,7 +1032,12 @@ class LivePaperCapture:
         if str(raw_reason).lower() == "stop_loss" and is_actual_loss:
             trade_type = getattr(trade, "trade_type", None) or self._get_trade_type(trade)
             trade_tier = getattr(trade, "tier", None) or "C"
+            trade_score = float(getattr(trade, "signal_score", 0.0) or 0.0)
             self._today_stopped_out_symbol_directions.add((trade.symbol, trade_type, trade_tier))
+            score_key = (trade.symbol, trade_type)
+            prev_score = self._today_stopped_out_scores.get(score_key)
+            if prev_score is None or trade_score > prev_score:
+                self._today_stopped_out_scores[score_key] = trade_score
             logger.info(
                 f"[PaperCapture] Stop-out recorded for {trade.symbol} ({trade_type}, Tier {trade_tier}) with net loss Rs {trade.net_pnl:.2f} - locked out from re-entry today"
             )
@@ -1006,34 +1058,33 @@ class LivePaperCapture:
         """Register an additional callback invoked after every close."""
         self._on_close_listeners.append(callback)
 
+    def _get_instrument_ltp(self, instrument: str) -> float:
+        """Fetch live LTP for a single option contract or 2-leg credit spread ('SHORT/LONG')."""
+        if not instrument:
+            return 0.0
+        if "/" in instrument:
+            parts = instrument.split("/")
+            if len(parts) == 2:
+                try:
+                    s_ltp = float(self._feed.get_ltp(parts[0].strip()) or 0.0)
+                    l_ltp = float(self._feed.get_ltp(parts[1].strip()) or 0.0)
+                    if s_ltp > 0 or l_ltp > 0:
+                        return round(max(0.0, s_ltp - l_ltp), 2)
+                except Exception:
+                    pass
+        try:
+            return float(self._feed.get_ltp(instrument) or 0.0)
+        except Exception:
+            return 0.0
+
     def poll_open_positions(self) -> None:
         """Fast periodic poll (e.g. every 15-30s) to update LTPs, advance real-time trailing stops,
-        and trigger 5-minute heartbeat status alerts for all open paper positions."""
+        poll active post-exit attribution watches, and trigger 5-minute heartbeat status alerts."""
         if not self.enabled or not self._tracker:
             return
         for tid, pos in list(self._tracker.open_positions.items()):
             try:
-                ltp = 0.0
-                if "/" in (pos.instrument or ""):
-                    parts = pos.instrument.split("/")
-                    if len(parts) == 2:
-                        try:
-                            s_ltp = float(self._feed.get_ltp(parts[0].strip()) or 0.0)
-                            l_ltp = float(self._feed.get_ltp(parts[1].strip()) or 0.0)
-                            if s_ltp > 0 or l_ltp > 0:
-                                ltp = round(max(0.0, s_ltp - l_ltp), 2)
-                        except Exception:
-                            ltp = 0.0
-                    if ltp <= 0.0:
-                        try:
-                            ltp = float(self._feed.get_ltp(pos.instrument) or 0.0)
-                        except Exception:
-                            pass
-                else:
-                    try:
-                        ltp = float(self._feed.get_ltp(pos.instrument) or 0.0)
-                    except Exception:
-                        ltp = 0.0
+                ltp = self._get_instrument_ltp(pos.instrument or "")
 
                 if ltp > 0:
                     pos.current_price = ltp
@@ -1043,6 +1094,36 @@ class LivePaperCapture:
                 self._tracker.check_heartbeat(pos, current_price=ltp if ltp > 0 else pos.entry_price)
             except Exception as e:
                 logger.debug(f"[PaperCapture] poll_open_positions error for {tid}: {e}")
+
+        # Actively refresh post-exit shadow watches so closed contracts do not stagnate in WATCHING
+        pet = getattr(self, "post_exit_tracker", None)
+        if pet and getattr(pet, "_watches", None):
+            try:
+                with pet._lock:
+                    watch_instruments = list({w.instrument for w in pet._watches.values() if w.instrument})
+                for inst in watch_instruments:
+                    ltp = self._get_instrument_ltp(inst)
+                    if ltp > 0:
+                        pet.on_tick(inst, ltp)
+            except Exception as pe_err:
+                logger.debug(f"[PaperCapture] post_exit_tracker poll failed: {pe_err}")
+
+    def finalize_post_exit_session(self) -> None:
+        """Finalize active PostExitTracker watches with latest market quotes at EOD."""
+        pet = getattr(self, "post_exit_tracker", None)
+        if not pet:
+            return
+        try:
+            eod_quotes = {}
+            with pet._lock:
+                insts = [w.instrument for w in pet._watches.values() if w.instrument]
+            for inst in set(insts):
+                px = self._get_instrument_ltp(inst)
+                if px > 0:
+                    eod_quotes[inst] = px
+            pet.on_session_end(quotes=eod_quotes)
+        except Exception as pe_err:
+            logger.debug(f"[PaperCapture] finalize_post_exit_session failed: {pe_err}")
 
     def on_bar(self, symbol: str, bar: Any,
                is_session_end: bool = False, is_square_off: bool = False):
@@ -1131,6 +1212,8 @@ class LivePaperCapture:
                 try:
                     self.post_exit_tracker.on_bar(snap)
                     self.post_exit_tracker.poll_micro_cache()
+                    if is_session_end:
+                        self.finalize_post_exit_session()
                 except Exception:
                     pass
         except Exception as e:

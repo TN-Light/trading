@@ -342,8 +342,10 @@ def test_credit_spread_0dte_strike_placement_bear_call():
     atm_strike = get_atm_strike(close, "NIFTY 50")
     interval = get_strike_interval("NIFTY 50")
 
+    import math
+    high_floor = float(math.floor(today_high / interval) * interval + interval)
     expected_strike = max(
-        strategy.get_atm_strike(today_high + 100.0, "NIFTY 50"),
+        high_floor,
         atm_strike + (2 * interval),
     )
     assert sig["short_strike"] == expected_strike, f"Expected {expected_strike}, got {sig['short_strike']}"
@@ -381,8 +383,10 @@ def test_credit_spread_0dte_strike_placement_bull_put():
     atm_strike = get_atm_strike(close, "NIFTY 50")
     interval = get_strike_interval("NIFTY 50")
 
+    import math
+    low_floor = float(math.ceil(today_low / interval) * interval - interval)
     expected_strike = min(
-        strategy.get_atm_strike(today_low - 100.0, "NIFTY 50"),
+        low_floor,
         atm_strike - (2 * interval),
     )
     assert sig["short_strike"] == expected_strike, f"Expected {expected_strike}, got {sig['short_strike']}"
@@ -405,11 +409,8 @@ def test_credit_spread_0dte_strike_placement_anchoring_above_high_when_gap_ran()
         sig = strategy.evaluate_spread(df, symbol="NIFTY 50", capital=100000, option_chain=chain)
 
     assert sig is not None
-    # 24280 + 50 = 24330 -> get_atm_strike(24330) = 24350
-    # atm_strike = 24000, atm_strike + 2*50 = 24100
-    # short_strike should be max(24350, 24100) = 24350!
-    # 24280 + sigma_buffer(100) = 24380 -> get_atm_strike(24380) = 24400
-    assert sig["short_strike"] == 24400.0, f"Expected 24400.0 anchored above session high with sigma buffer, got {sig['short_strike']}"
+    # Strictly next strike above 24280.0 = 24300.0 (max(24300, atm 24000 + sigma 100) = 24300.0)
+    assert sig["short_strike"] == 24300.0, f"Expected 24300.0 strictly above session high, got {sig['short_strike']}"
 
 
 # ============================================================================

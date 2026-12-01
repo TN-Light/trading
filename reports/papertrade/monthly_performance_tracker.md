@@ -1,9 +1,9 @@
 # 📊 PROMETHEUS — Monthly Performance Tracker
 
-**Tracking Period:** November 2026  
+**Tracking Period:** December 2026  
 **Initial Base Capital:** Rs 100,000  
 **Current Realized Net P&L:** **🟢 +Rs 301.86 (+0.30%)**  
-**Last Updated:** 2026-11-30 16:00:05 IST  
+**Last Updated:** 2026-12-01 16:00:18 IST  
 
 > [!IMPORTANT]
 > **Strict Capital Segregation Enforced (GEMINI.md §7)**:  
@@ -39,6 +39,7 @@
 | **2026-11-26** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,302 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 1T (0W/1L, Rs -997.06) |
 | **2026-11-27** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,302 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 3T (0W/3L, Rs -2,670.17) |
 | **2026-11-30** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,302 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 5T (1W/4L, Rs -3,418.23) |
+| **2026-12-01** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,302 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 1T (1W/0L, Rs +302.39) |
 
 ---
 
@@ -50,9 +51,9 @@
 
 | Metric | Sandbox Value | Operational Live Capital Impact | Status |
 | :--- | :---: | :---: | :---: |
-| **Total Sandbox Trades** | **32** | 0 Live Orders Sent | Quarantined |
-| **Sandbox Win Rate** | **31.2%** (10W / 22L) | N/A | Telemetry Only |
-| **Sandbox Net P&L** | **Rs -14,337.12** | **Rs 0.00 (Zero Capital Bleed)** | Protected |
+| **Total Sandbox Trades** | **33** | 0 Live Orders Sent | Quarantined |
+| **Sandbox Win Rate** | **33.3%** (11W / 22L) | N/A | Telemetry Only |
+| **Sandbox Net P&L** | **Rs -14,034.73** | **Rs 0.00 (Zero Capital Bleed)** | Protected |
 
 ### Sandbox Daily Breakdown
 
@@ -68,6 +69,7 @@
 | **2026-11-26** | 1 | 0W / 1L | 0% | **🔴 -Rs 997.1** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 1T (0W/1L, Rs -997.06) |
 | **2026-11-27** | 3 | 0W / 3L | 0% | **🔴 -Rs 2,670.2** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 3T (0W/3L, Rs -2,670.17) |
 | **2026-11-30** | 5 | 1W / 4L | 20% | **🔴 -Rs 3,418.2** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 5T (1W/4L, Rs -3,418.23) |
+| **2026-12-01** | 1 | 1W / 0L | 100% | **🟢 +Rs 302.4** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 1T (1W/0L, Rs +302.39) |
 
 ---
 
@@ -76,8 +78,8 @@
 | Population | Trades | Wins | Losses | Win Rate | Net P&L | Capital Impact |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Operational Live (Tier S, A, B)** | 2 | 2 | 0 | 100.0% | **+Rs 301.86** | **Realized to Equity** |
-| **Sandbox Telemetry (Tier C)** | 32 | 10 | 22 | 31.2% | Rs -14,337.12 | **Rs 0.00 (Segregated)** |
-| **Total Ledger Population** | 34 | 12 | 22 | 35.3% | Rs -14,035.26 | — |
+| **Sandbox Telemetry (Tier C)** | 33 | 11 | 22 | 33.3% | Rs -14,034.73 | **Rs 0.00 (Segregated)** |
+| **Total Ledger Population** | 35 | 13 | 22 | 37.1% | Rs -13,732.87 | — |
 
 ---
 

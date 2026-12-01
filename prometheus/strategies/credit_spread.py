@@ -305,12 +305,44 @@ class CreditSpreadStrategy:
                     else:
                         is_bullish = True
             else:
-                logger.info(
-                    f"CreditSpread skipped for {symbol}: Macro trend co-alignment failed "
-                    f"(1H Bullish={is_1h_bull}, 1H Bearish={is_1h_bear}, Spot {close:.1f} vs VWAP {vwap:.1f}). "
-                    f"Never sell Call Spreads in an uptrend or Put Spreads in a downtrend."
-                )
-                return None
+                # 0-DTE Tight-Range Expiry Pin Override:
+                # Prior-day closing spikes (e.g. closing MSCI/index rebalancing prints) can leave 1H EMA
+                # lagged bullish even after current-day spot opens and sells off in a narrow <= 1.2% pin.
+                # Only override when today's 1H momentum itself contradicts the stale EMA (i.e. stale 1H lag),
+                # never overriding an actively accelerating same-day 1H trend.
+                is_0dte_pin = (dte == 0) and (day_range <= close * 0.012)
+                if is_0dte_pin and len(today_bars) >= 4:
+                    recent_slice = today_bars.iloc[-8:] if len(today_bars) >= 8 else today_bars
+                    recent_2h_range = float(recent_slice["high"].max() - recent_slice["low"].min())
+                    is_0dte_pin = recent_2h_range <= max(2.0 * atr, close * 0.008)
+
+                today_open = float(today_bars["open"].iloc[0])
+                is_1h_stale_bull = False
+                is_1h_stale_bear = False
+                if df_1h is not None and len(df_1h) >= 2:
+                    last_1h = float(df_1h["close"].iloc[-1])
+                    recent_1h_peak = float(df_1h["close"].tail(6).max())
+                    recent_1h_trough = float(df_1h["close"].tail(6).min())
+                    is_1h_stale_bull = is_1h_bull and (close < today_open) and (last_1h < recent_1h_peak or close < last_1h)
+                    is_1h_stale_bear = is_1h_bear and (close > today_open) and (last_1h > recent_1h_trough or close > last_1h)
+
+                is_0dte_bear = bool(is_1h_stale_bull and is_below_vwap and (ema9 <= ema21 or (ema9 - ema21) <= 0.25 * atr))
+                is_0dte_bull = bool(is_1h_stale_bear and is_above_vwap and (ema9 >= ema21 or (ema21 - ema9) <= 0.25 * atr))
+                if is_0dte_pin and (is_0dte_bear or is_0dte_bull):
+                    is_bearish = is_0dte_bear
+                    is_bullish = is_0dte_bull
+                    logger.info(
+                        f"CreditSpread 0-DTE stale-1H override for {symbol}: "
+                        f"Range {day_range/close*100:.2f}% <= 1.20%, aligning with intraday VWAP "
+                        f"(Bearish={is_bearish}, Bullish={is_bullish}) on stalled 1H momentum."
+                    )
+                else:
+                    logger.info(
+                        f"CreditSpread skipped for {symbol}: Macro trend co-alignment failed "
+                        f"(1H Bullish={is_1h_bull}, 1H Bearish={is_1h_bear}, Spot {close:.1f} vs VWAP {vwap:.1f}). "
+                        f"Never sell Call Spreads in an uptrend or Put Spreads in a downtrend."
+                    )
+                    return None
         else:
             # Fallback when require_macro_trend=False (e.g. isolated test environments)
             is_bearish = (close < vwap) and (ema9 <= ema21)
@@ -378,13 +410,17 @@ class CreditSpreadStrategy:
                 logger.debug(f"OI wall discovery error for {symbol}: {e}")
 
         otm_steps = max(self.strike_otm_steps, int(min_index_buffer / interval))
-        
+
         if is_bearish:
             # Bear Call Spread: Place short strike above today's high / resistance
-            # Defect 32 Fix: Enforce sigma_buffer and oi_wall_strike on 0-DTE as well
             spread_type = "BEAR_CALL_SPREAD"
-            high_strike = get_atm_strike(today_high + sigma_buffer, symbol)
             calculated_strike = atm_strike + max(otm_steps * interval, sigma_buffer)
+            if dte == 0 and today_high >= (atm_strike + min_index_buffer):
+                # Session high already sits >= min_index_buffer above current spot: use next strict strike
+                # above today's high without double-counting sigma_buffer into zero-premium strikes.
+                high_strike = float(math.floor(today_high / interval) * interval + interval)
+            else:
+                high_strike = get_atm_strike(today_high + sigma_buffer, symbol)
             short_strike = max(high_strike, calculated_strike)
             if dte == 0:
                 short_strike = max(short_strike, atm_strike + (2 * interval))
@@ -396,10 +432,14 @@ class CreditSpreadStrategy:
             action = "SELL_CALL_SPREAD"
         elif is_bullish:
             # Bull Put Spread: Place short strike below today's low / support
-            # Defect 32 Fix: Enforce sigma_buffer and oi_wall_strike on 0-DTE as well
             spread_type = "BULL_PUT_SPREAD"
-            low_strike = get_atm_strike(today_low - sigma_buffer, symbol)
             calculated_strike = atm_strike - max(otm_steps * interval, sigma_buffer)
+            if dte == 0 and today_low <= (atm_strike - min_index_buffer):
+                # Session low already sits >= min_index_buffer below current spot: use next strict strike
+                # below today's low without double-counting sigma_buffer into zero-premium strikes.
+                low_strike = float(math.ceil(today_low / interval) * interval - interval)
+            else:
+                low_strike = get_atm_strike(today_low - sigma_buffer, symbol)
             short_strike = min(low_strike, calculated_strike)
             if dte == 0:
                 short_strike = min(short_strike, atm_strike - (2 * interval))

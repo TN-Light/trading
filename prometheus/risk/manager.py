@@ -630,11 +630,12 @@ class RiskManager:
                 if pos_symbol == trade_symbol:
                     correlated_exposure += pos_cost
 
-                # NIFTY and BANKNIFTY are correlated
+                # NIFTY, SENSEX, BANKNIFTY, and FINNIFTY share 0.88-0.98 intraday spot correlation
                 related = {
-                    "NIFTY 50": ["NIFTY BANK", "NIFTY FIN SERVICE"],
-                    "NIFTY BANK": ["NIFTY 50", "NIFTY FIN SERVICE"],
-                    "NIFTY FIN SERVICE": ["NIFTY BANK", "NIFTY 50"],
+                    "NIFTY 50": ["SENSEX", "NIFTY BANK", "NIFTY FIN SERVICE"],
+                    "SENSEX": ["NIFTY 50", "NIFTY BANK", "NIFTY FIN SERVICE"],
+                    "NIFTY BANK": ["NIFTY 50", "SENSEX", "NIFTY FIN SERVICE"],
+                    "NIFTY FIN SERVICE": ["NIFTY BANK", "NIFTY 50", "SENSEX"],
                 }
                 if trade_symbol in related.get(pos_symbol, []):
                     correlated_exposure += pos_cost * 0.7  # 70% correlation
