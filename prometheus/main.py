@@ -236,6 +236,7 @@ class Prometheus:
         # Capital
         cap_cfg = get_capital_config()
         self.initial_capital = cap_cfg.get("initial", 100000)
+        self._baseline_capital = float(self.initial_capital)
         if "initial" not in cap_cfg:
             logger.warning(
                 "capital.initial not found in settings.yaml — using default Rs 1,00,000. "
@@ -253,9 +254,9 @@ class Prometheus:
                     with sqlite3.connect(str(ledger_db)) as conn:
                         cur = conn.cursor()
                         # Segregate live capital (Tier S, A, B) from Tier C experimental learning sandbox
-                        cur.execute("SELECT COALESCE(SUM(net_pnl), 0.0) FROM paper_trades WHERE tier IN ('S', 'A', 'B')")
+                        cur.execute("SELECT COALESCE(SUM(net_pnl), 0.0) FROM paper_trades WHERE UPPER(COALESCE(tier, '')) IN ('S', 'A', 'B')")
                         cum_pnl = float(cur.fetchone()[0] or 0.0)
-                        baseline_cap = float(self.initial_capital)
+                        baseline_cap = float(self._baseline_capital)
                         self.initial_capital = max(1000.0, baseline_cap + cum_pnl)
                         logger.info(
                             f"[CONTINUOUS CAPITAL] Persistent Paper Capital loaded from live_ledger.sqlite (Tier S/A/B Live Only): "
@@ -513,7 +514,110 @@ class Prometheus:
         if self._paper_capture is None:
             logger.info("[PaperCapture] disabled (mode != paper or flag off)")
         else:
+            if hasattr(self._paper_capture, "add_close_listener"):
+                self._paper_capture.add_close_listener(self._on_paper_capture_trade_closed)
             logger.info("[PaperCapture] initialized and enabled")
+
+    @staticmethod
+    def _is_paper_capture_sole_ledger(obj) -> bool:
+        """Return True when LivePaperCapture is explicitly enabled in paper mode."""
+        pc = getattr(obj, "_paper_capture", None)
+        return pc is not None and isinstance(getattr(pc, "enabled", None), bool) and pc.enabled
+
+    @staticmethod
+    def _query_today_segregated_ledger(cursor, today_str: str) -> Dict[str, Any]:
+        """Query today's Tier S/A/B live rows vs Tier C sandbox rows from live_ledger.sqlite."""
+        cursor.execute(
+            "SELECT net_pnl, gross_pnl, tier FROM paper_trades WHERE substr(entry_time, 1, 10) = ?",
+            (today_str,),
+        )
+        rows = cursor.fetchall()
+        live_rows = [r for r in rows if (r[2] or "").upper() in ("S", "A", "B")]
+        tier_c_rows = [r for r in rows if (r[2] or "").upper() == "C"]
+
+        live_net = sum(r[0] for r in live_rows if r[0] is not None)
+        live_gross = sum(r[1] for r in live_rows if r[1] is not None)
+        live_costs = max(0.0, live_gross - live_net)
+        return {
+            "rows": rows,
+            "live_rows": live_rows,
+            "tier_c_rows": tier_c_rows,
+            "live_trades": len(live_rows),
+            "live_wins": sum(1 for r in live_rows if r[0] is not None and r[0] > 0),
+            "live_net": live_net,
+            "live_gross": live_gross,
+            "live_costs": live_costs,
+            "tier_c_trades": len(tier_c_rows),
+            "tier_c_wins": sum(1 for r in tier_c_rows if r[0] is not None and r[0] > 0),
+            "tier_c_pnl": sum(r[0] for r in tier_c_rows if r[0] is not None),
+        }
+
+    def _sync_live_paper_capital(self, cursor=None, today_str: Optional[str] = None) -> Optional[Tuple[float, float]]:
+        """Sync live capital and risk equity from cumulative Tier S/A/B net P&L in SQLite."""
+        import sqlite3
+
+        baseline = getattr(self, "_baseline_capital", None)
+        if not isinstance(baseline, (int, float)):
+            cfg_cap = get_capital_config().get("initial", 100000)
+            baseline = float(cfg_cap if isinstance(cfg_cap, (int, float)) else 100000.0)
+            self._baseline_capital = baseline
+
+        day_key = today_str or date.today().strftime("%Y-%m-%d")
+        own_conn = None
+        cur = cursor
+        try:
+            if cur is None:
+                ledger_path = PROJECT_ROOT.parent / "reports" / "papertrade" / "live_ledger.sqlite"
+                if not ledger_path.exists():
+                    ledger_path = Path("reports/papertrade/live_ledger.sqlite")
+                if not ledger_path.exists():
+                    return None
+                own_conn = sqlite3.connect(str(ledger_path))
+                cur = own_conn.cursor()
+
+            row = cur.execute(
+                "SELECT COALESCE(SUM(net_pnl), 0.0), "
+                "COALESCE(SUM(CASE WHEN substr(entry_time, 1, 10) = ? THEN net_pnl ELSE 0.0 END), 0.0) "
+                "FROM paper_trades WHERE UPPER(COALESCE(tier, '')) IN ('S', 'A', 'B')",
+                (day_key,),
+            ).fetchone()
+            cum_pnl = float(row[0] or 0.0) if row else 0.0
+            today_live_pnl = float(row[1] or 0.0) if row else 0.0
+        except Exception as e:
+            logger.debug(f"[PaperCapture] live capital sync skipped: {e}")
+            return None
+        finally:
+            if own_conn is not None:
+                own_conn.close()
+
+        live_equity = round(max(1000.0, float(baseline) + cum_pnl), 2)
+        today_live_rounded = round(today_live_pnl, 2)
+        self.capital = live_equity
+
+        risk_obj = getattr(self, "risk", None)
+        if risk_obj is not None:
+            risk_obj.current_capital = live_equity
+            cur_peak = getattr(risk_obj, "peak_capital", 0.0)
+            if isinstance(cur_peak, (int, float)):
+                risk_obj.peak_capital = max(float(cur_peak), live_equity)
+            risk_obj._daily_pnl = today_live_rounded
+
+        broker_obj = getattr(self, "broker", None)
+        if isinstance(broker_obj, PaperTrader):
+            broker_obj.available_cash = live_equity
+
+        return live_equity, today_live_rounded
+
+    def _on_paper_capture_trade_closed(self, trade) -> None:
+        """Immediately reflect closed Tier S/A/B profits in live capital and persisted state."""
+        if not Prometheus._is_paper_capture_sole_ledger(self):
+            return
+        tier = str(getattr(trade, "tier", "") or "").upper()
+        if tier not in ("S", "A", "B"):
+            return
+        synced = self._sync_live_paper_capital()
+        if synced and hasattr(self, "_persist_equity_state"):
+            self._persist_equity_state()
 
     def _paper_capture_feed_bars(self, symbols, bar_interval: str):
         """Fetch the latest closed bar for each symbol and forward it to the
@@ -4032,6 +4136,15 @@ class Prometheus:
                             stack.risk._daily_pnl = float(ms.get("daily_pnl", 0) or 0)
                         logger.info(f"[{label}] Equity restored: Rs {ms['equity']:,.0f} "
                                      f"(today's realized: Rs {stack.risk._daily_pnl:+,.0f})")
+            # LivePaperCapture is the sole source of truth for paper-mode equity:
+            # prevent stale equity_primary snapshots from rolling back closed Tier S/A/B profits.
+            if Prometheus._is_paper_capture_sole_ledger(self):
+                synced = self._sync_live_paper_capital()
+                if synced:
+                    logger.info(
+                        f"[CONTINUOUS CAPITAL] Synced post-restore equity from live_ledger.sqlite: "
+                        f"Rs {synced[0]:,.2f} (today's live net: Rs {synced[1]:+,.2f})"
+                    )
         except Exception as e:
             logger.debug(f"Equity restore error: {e}")
 
@@ -10191,11 +10304,16 @@ class Prometheus:
     def _send_daily_summary(self):
         """Send end-of-day summary."""
         state = self.risk.get_portfolio_state()
-        
+        is_pc_sole = Prometheus._is_paper_capture_sole_ledger(self)
+
         # Query true daily P&L and trade counts from SQLite live ledger (source of truth)
         daily_pnl = state.realized_pnl_today
+        daily_gross_pnl = daily_pnl
+        daily_costs = 0.0
         total_trades = state.trades_today
         winning = 0
+        report_equity = state.capital
+        ledger: Dict[str, Any] = {}
         try:
             import sqlite3
             today_str = date.today().strftime("%Y-%m-%d")
@@ -10203,38 +10321,45 @@ class Prometheus:
             c = conn.cursor()
             # Capital Segregation (GEMINI.md §7): Separate operational live trades (Tiers S, A, B)
             # from experimental sandbox learning trades (Tier C/D)
-            c.execute("SELECT net_pnl, gross_pnl, tier FROM paper_trades WHERE substr(entry_time, 1, 10) = ?", (today_str,))
-            rows = c.fetchall()
-            if rows:
-                live_rows = [r for r in rows if (r[2] or "").upper() in ("S", "A", "B")]
-                tier_c_rows = [r for r in rows if (r[2] or "").upper() == "C"]
-                total_trades = len(live_rows)
-                daily_pnl = sum(r[0] for r in live_rows if r[0] is not None)
-                winning = sum(1 for r in live_rows if r[0] is not None and r[0] > 0)
-                gross_prof = sum(r[1] for r in live_rows if r[1] is not None and r[1] > 0)
-                gross_los = sum(r[1] for r in live_rows if r[1] is not None and r[1] < 0)
-                tier_c_pnl = sum(r[0] for r in tier_c_rows if r[0] is not None)
-                tier_c_trades = len(tier_c_rows)
-                tier_c_wins = sum(1 for r in tier_c_rows if r[0] is not None and r[0] > 0)
+            ledger = Prometheus._query_today_segregated_ledger(c, today_str)
+            if ledger["rows"]:
+                total_trades = ledger["live_trades"]
+                daily_pnl = ledger["live_net"]
+                daily_gross_pnl = ledger["live_gross"]
+                daily_costs = ledger["live_costs"]
+                winning = ledger["live_wins"]
+            elif is_pc_sole:
+                total_trades = 0
+                daily_pnl = 0.0
+                daily_gross_pnl = 0.0
+                daily_costs = 0.0
+                winning = 0
+
+            if is_pc_sole:
+                synced = Prometheus._sync_live_paper_capital(self, cursor=c, today_str=today_str)
+                if synced:
+                    report_equity = synced[0]
             conn.close()
         except Exception as e:
             logger.debug(f"Failed to query SQLite for daily summary: {e}")
 
-        # state.capital (RiskManager.current_capital) already incorporates realized daily P&L.
-        # Adding state.capital + daily_pnl double-counted P&L. Reported equity is state.capital.
+        # state.capital (RiskManager.current_capital) already incorporates realized daily P&L
+        # (and is synced from live_ledger.sqlite Tier S/A/B net_pnl when LivePaperCapture is active).
         self.telegram.alert_daily_summary({
             "daily_pnl": daily_pnl,
+            "gross_pnl": daily_gross_pnl,
+            "total_costs": daily_costs,
             "total_trades": total_trades,
             "winning_trades": winning,
-            "equity": state.capital,
+            "equity": report_equity,
             "intraday_guardrail_audit": self._get_intraday_guardrail_audit_line(),
-            "tier_c_pnl": locals().get("tier_c_pnl", 0.0),
-            "tier_c_trades": locals().get("tier_c_trades", 0),
-            "tier_c_wins": locals().get("tier_c_wins", 0),
+            "tier_c_pnl": ledger.get("tier_c_pnl", 0.0),
+            "tier_c_trades": ledger.get("tier_c_trades", 0),
+            "tier_c_wins": ledger.get("tier_c_wins", 0),
         })
 
-        # Multi-account summary
-        if self.multi_account is not None:
+        # Multi-account summary (disabled when LivePaperCapture is the sole paper engine)
+        if self.multi_account is not None and not is_pc_sole:
             self.multi_account.record_all_equity()
             summaries = self.multi_account.get_summary_table()
             self.dashboard.show_multi_account_summary(summaries)
@@ -10255,24 +10380,28 @@ class Prometheus:
         try:
             from prometheus.papertrade.metrics import record_daily_performance
             today_str = datetime.now().strftime("%Y-%m-%d")
-            all_tr = len(rows) if 'rows' in locals() and rows else 0
-            all_w = sum(1 for r in rows if r[0] is not None and r[0] > 0) if 'rows' in locals() and rows else 0
+            rows = ledger.get("rows") or []
+            live_rows = ledger.get("live_rows") or []
+            tier_c_rows = ledger.get("tier_c_rows") or []
+
+            all_tr = len(rows)
+            all_w = sum(1 for r in rows if r[0] is not None and r[0] > 0)
             all_l = max(0, all_tr - all_w)
-            all_gross_prof = sum(r[1] for r in rows if r[1] is not None and r[1] > 0) if 'rows' in locals() and rows else 0.0
-            all_gross_los = sum(r[1] for r in rows if r[1] is not None and r[1] < 0) if 'rows' in locals() and rows else 0.0
-            all_net_pnl = sum(r[0] for r in rows if r[0] is not None) if 'rows' in locals() and rows else 0.0
+            all_gross_prof = sum(r[1] for r in rows if r[1] is not None and r[1] > 0)
+            all_gross_los = sum(r[1] for r in rows if r[1] is not None and r[1] < 0)
+            all_net_pnl = sum(r[0] for r in rows if r[0] is not None)
 
-            live_tr = len(live_rows) if 'live_rows' in locals() and live_rows else 0
-            live_w = sum(1 for r in live_rows if r[0] is not None and r[0] > 0) if 'live_rows' in locals() and live_rows else 0
+            live_tr = len(live_rows)
+            live_w = sum(1 for r in live_rows if r[0] is not None and r[0] > 0)
             live_l = max(0, live_tr - live_w)
-            live_net = sum(r[0] for r in live_rows if r[0] is not None) if 'live_rows' in locals() and live_rows else 0.0
+            live_net = sum(r[0] for r in live_rows if r[0] is not None)
 
-            sbx_tr = len(tier_c_rows) if 'tier_c_rows' in locals() and tier_c_rows else 0
-            sbx_w = sum(1 for r in tier_c_rows if r[0] is not None and r[0] > 0) if 'tier_c_rows' in locals() and tier_c_rows else 0
+            sbx_tr = len(tier_c_rows)
+            sbx_w = sum(1 for r in tier_c_rows if r[0] is not None and r[0] > 0)
             sbx_l = max(0, sbx_tr - sbx_w)
-            sbx_net = sum(r[0] for r in tier_c_rows if r[0] is not None) if 'tier_c_rows' in locals() and tier_c_rows else 0.0
+            sbx_net = sum(r[0] for r in tier_c_rows if r[0] is not None)
 
-            current_cap = float(getattr(self, "capital", state.capital))
+            current_cap = float(report_equity)
             record_daily_performance(
                 date_str=today_str,
                 total_trades=all_tr,
@@ -10693,9 +10822,10 @@ class Prometheus:
     def _tg_cmd_status(self, args: str = "") -> str:
         """Handle /status command — shows all accounts if multi-account is active."""
         mode_str = self.mode.upper()
+        is_pc_sole = Prometheus._is_paper_capture_sole_ledger(self)
 
-        # Multi-account summary
-        if self.multi_account is not None:
+        # Multi-account summary (bypassed when LivePaperCapture is sole paper engine)
+        if self.multi_account is not None and not is_pc_sole:
             text = (
                 f"\U0001f4ca <b>STATUS  \u2014  MULTI-ACCOUNT</b>\n"
                 f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n"
@@ -10721,6 +10851,11 @@ class Prometheus:
 
         # Single account fallback
         state = self.risk.get_portfolio_state()
+        display_capital = state.capital
+        if is_pc_sole:
+            synced = Prometheus._sync_live_paper_capital(self)
+            if synced and isinstance(getattr(self, "capital", None), (int, float)):
+                display_capital = synced[0]
         positions = self.broker.get_positions() if hasattr(self.broker, "get_positions") else []
         n_pos = len(positions)
         halted = "\U0001f6d1 HALTED" if self.risk._halted else "\u2705 ACTIVE"
@@ -10729,7 +10864,7 @@ class Prometheus:
             f"\U0001f4ca <b>STATUS</b>\n"
             f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n"
             f"Mode:       <b>{mode_str}</b>  {halted}\n"
-            f"Capital:    <code>Rs {state.capital:,.0f}</code>\n"
+            f"Capital:    <code>Rs {display_capital:,.0f}</code>\n"
             f"Positions:  <code>{n_pos}</code>\n"
         )
 
@@ -10833,22 +10968,28 @@ class Prometheus:
         started_at = getattr(self, "_paper_loop_started_at", None)
         interval_seconds = getattr(self, "_paper_scan_interval_seconds", None)
         mode_str = self.mode.upper()
+        is_pc_sole = Prometheus._is_paper_capture_sole_ledger(self)
 
         primary_state = self.risk.get_portfolio_state()
+        primary_capital = primary_state.capital
+        if is_pc_sole:
+            synced = Prometheus._sync_live_paper_capital(self)
+            if synced:
+                primary_capital = synced[0]
         primary_positions = self.broker.get_positions() if hasattr(self.broker, "get_positions") else []
         primary_n_pos = len(primary_positions)
 
-        if self.multi_account is not None:
+        if self.multi_account is not None and not is_pc_sole:
             summaries = self.multi_account.get_summary_table()
             account_count = 1 + len(summaries)
-            total_initial = primary_state.capital + sum(s.get("initial", 0) for s in summaries)
-            total_equity = primary_state.capital + sum(s.get("equity", 0) for s in summaries)
+            total_initial = primary_capital + sum(s.get("initial", 0) for s in summaries)
+            total_equity = primary_capital + sum(s.get("equity", 0) for s in summaries)
             total_positions = primary_n_pos + sum(s.get("open_positions", 0) for s in summaries)
             total_trades = primary_state.trades_today + sum(s.get("trades", 0) for s in summaries)
         else:
             account_count = 1
-            total_initial = primary_state.capital
-            total_equity = primary_state.capital
+            total_initial = primary_capital
+            total_equity = primary_capital
             total_positions = primary_n_pos
             total_trades = primary_state.trades_today
 
@@ -10866,7 +11007,7 @@ class Prometheus:
             f"Status:     {status_line}\n"
             f"Mode:       <b>{mode_str}</b>\n"
             f"Accounts:   <code>{account_count}</code>\n"
-            f"Primary:    <b>{primary_state.capital / 1000:.0f}K PAPER</b>\n"
+            f"Primary:    <b>{primary_capital / 1000:.0f}K PAPER</b>\n"
             f"Scan loop:  <code>{interval_text}</code>\n"
             f"Positions:  <code>{total_positions}</code>\n"
             f"Trades:     <code>{total_trades}</code>\n"
@@ -10885,7 +11026,7 @@ class Prometheus:
                     f"<code>Rs {pnl:+,.0f}</code>\n"
                 )
 
-        if self.multi_account is not None:
+        if self.multi_account is not None and not is_pc_sole:
             text += "\n<b>Secondary Paper Accounts</b>\n"
             for s in self.multi_account.get_summary_table():
                 pnl_emoji = "\U0001f7e2" if s["pnl"] >= 0 else "\U0001f534"
@@ -10914,13 +11055,15 @@ class Prometheus:
     def _tg_cmd_pnl(self, args: str = "") -> str:
         """Handle /pnl command — surfaces true realized P&L from SQLite live ledger."""
         state = self.risk.get_portfolio_state()
-        
+        is_pc_sole = Prometheus._is_paper_capture_sole_ledger(self)
+
         # Query true daily P&L and trade counts from SQLite live ledger (source of truth)
         realized_pnl = state.realized_pnl_today
         trades_count = state.trades_today
         wins_count = 0
         tier_c_pnl = 0.0
         tier_c_count = 0
+        portfolio_cap = state.capital
         try:
             import sqlite3
             today_str = date.today().strftime("%Y-%m-%d")
@@ -10928,17 +11071,22 @@ class Prometheus:
             c = conn.cursor()
             # Capital Segregation (GEMINI.md Section 7 & Architecture Manual Section 9):
             # Query tier and segregate operational live trades (Tiers S, A, B) from experimental sandbox (Tier C)
-            c.execute("SELECT net_pnl, gross_pnl, tier FROM paper_trades WHERE substr(entry_time, 1, 10) = ?", (today_str,))
-            rows = c.fetchall()
-            if rows:
-                live_rows = [r for r in rows if (r[2] or "").upper() in ("S", "A", "B")]
-                tier_c_rows = [r for r in rows if (r[2] or "").upper() == "C"]
-                trades_count = len(live_rows)
-                realized_pnl = sum(r[0] for r in live_rows if r[0] is not None)
-                wins_count = sum(1 for r in live_rows if r[0] is not None and r[0] > 0)
-                if tier_c_rows:
-                    tier_c_pnl = sum(r[0] for r in tier_c_rows if r[0] is not None)
-                    tier_c_count = len(tier_c_rows)
+            ledger = Prometheus._query_today_segregated_ledger(c, today_str)
+            if ledger["rows"]:
+                trades_count = ledger["live_trades"]
+                realized_pnl = ledger["live_net"]
+                wins_count = ledger["live_wins"]
+                tier_c_pnl = ledger["tier_c_pnl"]
+                tier_c_count = ledger["tier_c_trades"]
+            elif is_pc_sole:
+                trades_count = 0
+                realized_pnl = 0.0
+                wins_count = 0
+
+            if is_pc_sole:
+                synced = Prometheus._sync_live_paper_capital(self, cursor=c, today_str=today_str)
+                if synced:
+                    portfolio_cap = synced[0]
             conn.close()
         except Exception as e:
             logger.debug(f"Failed to query SQLite for /pnl: {e}")
@@ -10947,9 +11095,9 @@ class Prometheus:
         used_pct = abs(realized_pnl) / self.risk.max_daily_loss * 100 if self.risk.max_daily_loss > 0 else 0
         wr_pct = (wins_count / trades_count * 100) if trades_count > 0 else 0.0
 
-        # Multi-account P&L section
+        # Multi-account P&L section (bypassed when LivePaperCapture is sole paper engine)
         multi_section = ""
-        if self.multi_account is not None:
+        if self.multi_account is not None and not is_pc_sole:
             multi_section = "\n<b>Accounts Breakdown:</b>\n"
             for label, stack in self.multi_account.stacks.items():
                 s = stack.get_summary()
@@ -10967,7 +11115,7 @@ class Prometheus:
             f"\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n"
             f"{emoji} <b>Net P&amp;L:  <code>Rs {realized_pnl:+,.2f}</code></b>\n"
             f"Trades:     <code>{trades_count}</code> (Won: {wins_count}, WR: {wr_pct:.0f}%)\n"
-            f"Portfolio:  <code>Rs {state.capital:,.0f}</code>\n"
+            f"Portfolio:  <code>Rs {portfolio_cap:,.0f}</code>\n"
             f"{tier_c_note}\n"
             f"Daily limit: <code>Rs {self.risk.max_daily_loss:,.0f}</code>\n"
             f"Loss used:   <code>{used_pct:.0f}%</code>"
@@ -11651,7 +11799,8 @@ def main():
         prometheus.run_signal_mode(interval_seconds=args.interval)
 
     elif args.mode == "paper":
-        if getattr(args, "multi_account", False) or bool(get("multi_account.enabled", False)):
+        pc_enabled = bool(get("paper_capture.enabled", True))
+        if getattr(args, "multi_account", False) or (bool(get("multi_account.enabled", False)) and not pc_enabled):
             prometheus.init_multi_account()
         prometheus.init_paper_capture()
         if args.combined:

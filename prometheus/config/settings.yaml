@@ -452,7 +452,10 @@ paper:
     max_weekly_loss_pct: 100.0
     pause_duration_minutes: 15
 multi_account:
-  enabled: true
+  # Disabled while LivePaperCapture is the sole paper execution engine
+  # (avoids phantom 0-trade paper_100k status/EOD messages). Pass --multi-account
+  # explicitly on CLI when running multi-account comparison sweeps.
+  enabled: false
   accounts:
   - capital: 100000
     label: paper_100k
