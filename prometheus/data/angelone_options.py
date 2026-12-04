@@ -1283,11 +1283,12 @@ class AngelOneOptionChain:
 # Factory
 # ============================================================================
 
-def create_angelone_option_chain() -> Optional[AngelOneOptionChain]:
-    """Create from existing AngelOneFetcher. Returns None if credentials missing."""
+def create_angelone_option_chain(fetcher: Optional[Any] = None) -> Optional[AngelOneOptionChain]:
+    """Create option chain wrapper, reusing an existing AngelOneFetcher when provided."""
     try:
-        from prometheus.data.angelone_fetcher import create_angelone_fetcher
-        fetcher = create_angelone_fetcher()
+        if fetcher is None:
+            from prometheus.data.angelone_fetcher import create_angelone_fetcher
+            fetcher = create_angelone_fetcher()
         if fetcher is None:
             return None
         return AngelOneOptionChain(fetcher)

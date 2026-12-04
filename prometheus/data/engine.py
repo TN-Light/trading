@@ -11,8 +11,9 @@ NSE direct: For options chain and OI data
 import pandas as pd
 import numpy as np
 from datetime import datetime, date, timedelta
-from typing import Optional, List, Dict, Tuple
+from typing import Optional, List, Dict, Tuple, Any
 import time
+import threading
 import requests
 import json
 
@@ -432,11 +433,11 @@ class DataEngine:
         except Exception:
             pass
 
-        # Angel One option chain (real premiums, OI, Greeks)
+        # Angel One option chain (real premiums, OI, Greeks) — share primary fetcher & limiter
         self.angelone_options = None
         try:
             from prometheus.data.angelone_options import create_angelone_option_chain
-            self.angelone_options = create_angelone_option_chain()
+            self.angelone_options = create_angelone_option_chain(fetcher=self.angelone)
             if self.angelone_options:
                 logger.info("Angel One option chain available (real premiums + Greeks)")
         except Exception:
@@ -446,13 +447,142 @@ class DataEngine:
         self.store = DataStore()
         self._mem_cache: Dict[str, tuple] = {}
         self._mem_cache_ttl_seconds: float = 45.0
+        self._mem_cache_lock = threading.RLock()
+        self._inflight_locks: Dict[str, threading.Lock] = {}
 
         logger.info("Data Engine initialized")
+
+    def _get_cache_lock(self) -> threading.RLock:
+        """Return cache RLock, lazily initializing if subclassed via __new__."""
+        lock = getattr(self, "_mem_cache_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._mem_cache_lock = lock
+        return lock
+
+    def _get_inflight_lock(self, key: str) -> threading.Lock:
+        """Return per-(symbol, interval) single-flight lock for coalescing concurrent fetches."""
+        with self._get_cache_lock():
+            locks = getattr(self, "_inflight_locks", None)
+            if locks is None:
+                locks = {}
+                self._inflight_locks = locks
+            if key not in locks:
+                locks[key] = threading.Lock()
+            return locks[key]
+
+    def _get_mem_cache_ttl(
+        self,
+        interval: str,
+        is_live_trading_hours: bool,
+        is_intraday_bar: bool,
+    ) -> float:
+        """Return memory cache TTL without truncating live intraday scans mid-cycle."""
+        mem_ttl = getattr(self, "_mem_cache_ttl_seconds", 45.0)
+        if is_live_trading_hours and is_intraday_bar and interval in ("60minute", "hour"):
+            return max(mem_ttl, 300.0)
+        return mem_ttl
+
+    @staticmethod
+    def _extract_last_timestamp(df: pd.DataFrame) -> Optional[Any]:
+        if df is None or df.empty:
+            return None
+        if "timestamp" in df.columns:
+            return df.iloc[-1].get("timestamp")
+        if isinstance(df.index, pd.DatetimeIndex):
+            return df.index[-1]
+        return None
+
+    @staticmethod
+    def _slice_cached_days(df: pd.DataFrame, target_days: int) -> pd.DataFrame:
+        """Slice a superset cached DataFrame down to the requested lookback days."""
+        if df is None or df.empty or "timestamp" not in df.columns:
+            return df.copy()
+        try:
+            ts = pd.to_datetime(df["timestamp"], errors="coerce")
+            valid_ts = ts.dropna()
+            if valid_ts.empty:
+                return df.copy()
+            anchor_date = valid_ts.iloc[-1].date()
+            cutoff_date = anchor_date - timedelta(days=target_days)
+            sliced = df.loc[ts.dt.date >= cutoff_date]
+            if not sliced.empty:
+                return sliced.reset_index(drop=True)
+        except Exception:
+            pass
+        return df.copy()
+
+    def _lookup_mem_cache(
+        self,
+        symbol: str,
+        interval: str,
+        days: int,
+        is_live_trading_hours: bool,
+        is_intraday_bar: bool,
+        today_d: date,
+        max_ttl: Optional[float] = None,
+        require_today_bar: bool = False,
+    ) -> Optional[pd.DataFrame]:
+        """Look up exact or superset-day cached historical DataFrame under lock."""
+        cache = getattr(self, "_mem_cache", None)
+        if not cache:
+            return None
+
+        mem_ttl = (
+            max_ttl
+            if max_ttl is not None
+            else self._get_mem_cache_ttl(interval, is_live_trading_hours, is_intraday_bar)
+        )
+        now_ts = time.time()
+        exact_key = f"{symbol}:{interval}:{days}"
+        prefix = f"{symbol}:{interval}:"
+
+        with self._get_cache_lock():
+            candidates: List[Tuple[int, float, pd.DataFrame]] = []
+            for k, entry in list(cache.items()):
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    continue
+                cdf, cts = entry
+                if k == exact_key:
+                    candidates.append((days, float(cts), cdf))
+                elif k.startswith(prefix):
+                    suffix = k[len(prefix):]
+                    try:
+                        cached_days = int(suffix)
+                    except ValueError:
+                        continue
+                    if cached_days >= days:
+                        candidates.append((cached_days, float(cts), cdf))
+
+            # Prefer freshest batch first, breaking ties toward exact lookback span
+            candidates.sort(key=lambda item: (-item[1], abs(item[0] - days)))
+
+            for cached_days, cached_ts, cached_df in candidates:
+                if cached_df is None or cached_df.empty:
+                    continue
+                if (now_ts - cached_ts) >= mem_ttl:
+                    continue
+
+                if (is_live_trading_hours and is_intraday_bar) or require_today_bar:
+                    last_ts = self._extract_last_timestamp(cached_df)
+                    if last_ts is not None:
+                        last_bar_d = pd.to_datetime(last_ts).date()
+                        if last_bar_d < today_d:
+                            continue
+                    elif require_today_bar:
+                        continue
+
+                if cached_days > days:
+                    return self._slice_cached_days(cached_df, days)
+                return cached_df.copy()
+
+        return None
 
     def clear_mem_cache(self):
         """Clear short-term in-memory historical candle cache."""
         if hasattr(self, "_mem_cache"):
-            self._mem_cache.clear()
+            with self._get_cache_lock():
+                self._mem_cache.clear()
 
     def configure_historical_fetch(self, source: str = "auto", retries: int = 2):
         """Configure historical data provider selection and retry behavior."""
@@ -576,6 +706,20 @@ class DataEngine:
         logger.warning(f"Unknown source '{source}'")
         return pd.DataFrame()
 
+    def _is_angelone_historical_cooldown(self) -> bool:
+        """Return True when the shared Angel One HISTORICAL endpoint is in cooldown."""
+        ao = getattr(self, "angelone", None)
+        if not ao:
+            return False
+        rl = getattr(ao, "rate_limiter", None) or getattr(ao, "_rate_limiter", None)
+        if rl is None or not hasattr(rl, "is_in_cooldown"):
+            return False
+        try:
+            from prometheus.data.rate_limiter import EndpointCategory
+            return bool(rl.is_in_cooldown(EndpointCategory.HISTORICAL))
+        except Exception:
+            return False
+
     def _fetch_with_retry(
         self,
         source: str,
@@ -603,6 +747,12 @@ class DataEngine:
                     return df
             except Exception as e:
                 logger.warning(f"{source} fetch attempt {attempt}/{self.fetch_retries} failed: {e}")
+
+            if source == "angelone" and self._is_angelone_historical_cooldown():
+                logger.info(
+                    f"Skipping outer retry for {symbol} ({interval}) — Angel One HISTORICAL cooldown active"
+                )
+                break
 
             if attempt < self.fetch_retries:
                 time.sleep(min(2 * attempt, 5))
@@ -638,54 +788,87 @@ class DataEngine:
             force_refresh = True
 
         mem_key = f"{symbol}:{interval}:{days}"
-        now_ts = time.time()
-        if not bypass_mem_cache and hasattr(self, "_mem_cache") and mem_key in self._mem_cache:
-            cached_df, cached_ts = self._mem_cache[mem_key]
-            mem_ttl = getattr(self, "_mem_cache_ttl_seconds", 45.0)
-            if is_live_trading_hours and is_intraday_bar:
-                if interval in ("60minute", "hour"):
-                    mem_ttl = 300.0  # 5 minutes for 1-Hour HTF candles to eliminate broker API rate limits
-                else:
-                    mem_ttl = min(mem_ttl, 30.0)
-
-            if (now_ts - cached_ts) < mem_ttl:
-                if cached_df is not None and not cached_df.empty:
-                    # Guard memory cache against stale yesterday bars during market hours
-                    is_mem_fresh = True
-                    if is_live_trading_hours and is_intraday_bar:
-                        last_ts = cached_df.iloc[-1].get("timestamp")
-                        if last_ts is not None:
-                            last_bar_d = pd.to_datetime(last_ts).date()
-                            if last_bar_d < today_d:
-                                is_mem_fresh = False
-                    if is_mem_fresh:
-                        logger.debug(f"DataEngine: short-term memory cache hit for {symbol} ({interval}, {days}d)")
-                        return cached_df.copy()
+        if not bypass_mem_cache:
+            mem_hit = self._lookup_mem_cache(
+                symbol=symbol,
+                interval=interval,
+                days=days,
+                is_live_trading_hours=is_live_trading_hours,
+                is_intraday_bar=is_intraday_bar,
+                today_d=today_d,
+            )
+            if mem_hit is not None:
+                logger.debug(
+                    f"DataEngine: short-term memory cache hit for {symbol} ({interval}, {days}d)"
+                )
+                return mem_hit
 
         end_date = datetime.now(IST).strftime("%Y-%m-%d")
         start_date = (datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d")
 
-        # Check cache first only in auto mode. When source is explicitly forced or force_refresh is requested,
-        # bypass shared cache so provider comparisons and live scans stay deterministic.
-        use_cache = (self.historical_source == "auto") and (not force_refresh)
-        # Always bypass cache for large intraday requests targeting CSV overrides
+        with self._get_inflight_lock(f"{symbol}:{interval}"):
+            if not bypass_mem_cache:
+                mem_hit = self._lookup_mem_cache(
+                    symbol=symbol,
+                    interval=interval,
+                    days=days,
+                    is_live_trading_hours=is_live_trading_hours,
+                    is_intraday_bar=is_intraday_bar,
+                    today_d=today_d,
+                )
+                if mem_hit is not None:
+                    logger.debug(
+                        f"DataEngine: coalesced memory cache hit for {symbol} ({interval}, {days}d)"
+                    )
+                    return mem_hit
+
+            return self._fetch_historical_uncached(
+                symbol=symbol,
+                days=days,
+                interval=interval,
+                start_date=start_date,
+                end_date=end_date,
+                mem_key=mem_key,
+                force_refresh=force_refresh,
+                bypass_mem_cache=bypass_mem_cache,
+                is_live_trading_hours=is_live_trading_hours,
+                is_intraday_bar=is_intraday_bar,
+                today_d=today_d,
+            )
+
+    def _fetch_historical_uncached(
+        self,
+        symbol: str,
+        days: int,
+        interval: str,
+        start_date: str,
+        end_date: str,
+        mem_key: str,
+        force_refresh: bool,
+        bypass_mem_cache: bool,
+        is_live_trading_hours: bool,
+        is_intraday_bar: bool,
+        today_d: date,
+    ) -> pd.DataFrame:
+        """Fetch historical OHLCV from SQLite cache or ordered upstream sources."""
+        from prometheus.utils.indian_market import is_trading_day
+        from datetime import time as dtime
         import os
+
+        now_ist = datetime.now(IST)
+        use_cache = (self.historical_source == "auto") and (not force_refresh)
         if os.path.exists(f"dataset/{symbol}_{interval}.csv") and not is_live_trading_hours:
             use_cache = False
-        # In live trading hours for intraday bars, NEVER read from SQLite cache
         if is_live_trading_hours and is_intraday_bar:
             use_cache = False
-            
+
         if use_cache:
             cached = self.store.get_ohlcv(symbol, interval, start=start_date, end=end_date)
             if not cached.empty and len(cached) > (days * 0.5):
-                # Critical Freshness Guard (2026-09-11 audit):
-                # For intraday intervals during trading hours, cache is only valid if it includes today's bars.
-                # Serving yesterday's cache causes strategies to evaluate stale historical setups!
                 is_fresh = True
                 if is_trading_day(today_d) and now_ist.time() >= dtime(9, 15):
                     if is_intraday_bar:
-                        last_ts = cached.iloc[-1].get("timestamp")
+                        last_ts = self._extract_last_timestamp(cached)
                         if last_ts is not None:
                             last_bar_date = pd.to_datetime(last_ts).date()
                             if last_bar_date < today_d:
@@ -693,7 +876,8 @@ class DataEngine:
                 if is_fresh:
                     logger.debug(f"Using cached data for {symbol} ({len(cached)} rows)")
                     if hasattr(self, "_mem_cache"):
-                        self._mem_cache[mem_key] = (cached.copy(), time.time())
+                        with self._get_cache_lock():
+                            self._mem_cache[mem_key] = (cached.copy(), time.time())
                     return cached
 
         source_order = self._get_source_order(symbol, interval, days)
@@ -715,9 +899,9 @@ class DataEngine:
 
             # Strict Live Freshness Guard:
             # During live market hours on a trading day, assert that the latest candle is from TODAY.
-            # If a source returns historical data ending yesterday or earlier, reject it!
             if is_live_trading_hours and is_intraday_bar:
-                last_ts = pd.to_datetime(df.iloc[-1].get("timestamp"))
+                last_ts_raw = self._extract_last_timestamp(df)
+                last_ts = pd.to_datetime(last_ts_raw) if last_ts_raw is not None else None
                 if last_ts is not None:
                     last_bar_date = last_ts.date()
                     if last_bar_date < today_d:
@@ -736,15 +920,67 @@ class DataEngine:
             if source != "csv":
                 self.store.save_ohlcv(df, symbol, interval)
             if hasattr(self, "_mem_cache"):
-                self._mem_cache[mem_key] = (df.copy(), time.time())
+                with self._get_cache_lock():
+                    self._mem_cache[mem_key] = (df.copy(), time.time())
             logger.info(f"Fetched {len(df)} rows for {symbol} via {source}")
             return df
+
+        if is_live_trading_hours and is_intraday_bar and not bypass_mem_cache:
+            grace_hit = self._lookup_mem_cache(
+                symbol=symbol,
+                interval=interval,
+                days=days,
+                is_live_trading_hours=is_live_trading_hours,
+                is_intraday_bar=is_intraday_bar,
+                today_d=today_d,
+                max_ttl=900.0,
+                require_today_bar=True,
+            )
+            if grace_hit is not None:
+                logger.warning(
+                    f"Transient live fetch failure for {symbol} ({interval}, {days}d); "
+                    f"serving same-day cached batch (<900s old, {len(grace_hit)} bars) "
+                    f"instead of empty DataFrame."
+                )
+                return grace_hit
 
         logger.error(
             f"Historical fetch failed for {symbol} ({interval}, {days}d). "
             f"Tried sources: {', '.join(source_order)}"
         )
         return pd.DataFrame()
+
+    def _fetch_angelone_candle_data(self, params: dict) -> Optional[dict]:
+        """Fetch raw Angel One candle data via the HISTORICAL rate-limiter bucket."""
+        if not self.angelone:
+            return None
+        from prometheus.data.rate_limiter import EndpointCategory, PriorityTier
+
+        if hasattr(self.angelone, "get_candle_data"):
+            return self.angelone.get_candle_data(
+                params,
+                priority=PriorityTier.P4_BACKGROUND_SCANNER,
+            )
+
+        if hasattr(self.angelone, "_ensure_connected") and not self.angelone._ensure_connected():
+            return None
+
+        rl = getattr(self.angelone, "rate_limiter", None) or getattr(self.angelone, "_rate_limiter", None)
+        if rl is not None:
+            if hasattr(rl, "acquire"):
+                if not rl.acquire(
+                    EndpointCategory.HISTORICAL,
+                    priority=PriorityTier.P4_BACKGROUND_SCANNER,
+                    timeout=5.0,
+                ):
+                    return None
+            else:
+                rl.wait(EndpointCategory.HISTORICAL)
+
+        obj = getattr(self.angelone, "_obj", None)
+        if obj is None:
+            return None
+        return obj.getCandleData(params)
 
     def _clean_ohlcv(self, df: pd.DataFrame, source: str = "", interval: str = "day") -> pd.DataFrame:
         """Ensure OHLCV data is timezone-normalized to IST, sorted, and de-duplicated."""
@@ -879,14 +1115,8 @@ class DataEngine:
                     "fromdate": (now - timedelta(days=5)).strftime("%Y-%m-%d 09:15"),
                     "todate": now.strftime("%Y-%m-%d 15:40"),
                 }
-                if self.angelone._ensure_connected():
-                    # Route through the shared rate limiter instead of
-                    # the old manual lock+sleep — respects global cooldown
-                    # and prevents this call from stealing a slot from
-                    # a concurrent candle fetch.
-                    self.angelone._rate_limiter.wait()
-                    result = self.angelone._obj.getCandleData(params)
-                    if result and result.get("status") and result.get("data"):
+                result = self._fetch_angelone_candle_data(params)
+                if result and result.get("status") and result.get("data"):
                         candles = result["data"]
                         if candles:
                             vix = float(candles[-1][4])  # close of latest candle
@@ -965,10 +1195,8 @@ class DataEngine:
                     "fromdate": (now - timedelta(days=90)).strftime("%Y-%m-%d 09:15"),
                     "todate": now.strftime("%Y-%m-%d 15:40"),
                 }
-                if self.angelone._ensure_connected():
-                    self.angelone._rate_limiter.wait()
-                    res = self.angelone._obj.getCandleData(params)
-                    if res and res.get("status") and res.get("data"):
+                res = self._fetch_angelone_candle_data(params)
+                if res and res.get("status") and res.get("data"):
                         candles = res["data"]
                         for c in candles:
                             v = float(c[4])
