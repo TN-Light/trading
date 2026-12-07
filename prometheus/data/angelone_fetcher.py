@@ -183,6 +183,30 @@ class AngelOneFetcher:
                 return self._login()
             return True
 
+    @staticmethod
+    def _is_rate_limit_error(err_msg: str = "", err_code: str = "") -> bool:
+        """Detect SmartAPI or WAF rate-limit responses from codes or exception strings."""
+        code_u = str(err_code or "").upper()
+        if code_u in ("AB1021", "AB1020"):
+            return True
+        msg_l = str(err_msg or "").lower()
+        return any(
+            tok in msg_l
+            for tok in (
+                "exceeding access rate",
+                "access denied",
+                "ab1021",
+                "ab1020",
+                "429",
+                "too many requests",
+            )
+        )
+
+    def _apply_historical_rate_limit_cooldown(self, wait_seconds: float) -> None:
+        """Propagate cooldown on EndpointCategory.HISTORICAL across both limiter refs."""
+        self.rate_limiter.set_cooldown(wait_seconds, endpoint=EndpointCategory.HISTORICAL)
+        self._rate_limiter.set_cooldown(wait_seconds, endpoint=EndpointCategory.HISTORICAL)
+
     def fetch_historical(
         self,
         symbol: str,
@@ -279,52 +303,48 @@ class AngelOneFetcher:
                     if result and not result.get("status"):
                         err_code = str(result.get("errorcode", ""))
                         err_msg = str(result.get("message", ""))
-                        if err_code == "AB1021" or "too many requests" in err_msg.lower():
-                            # Fast backoff: 1s, 2s
-                            wait = min(1.0 + (1.0 * attempt), 2.5)
-                            # Set cooldown on historical endpoint and propagate
-                            self.rate_limiter.set_cooldown(wait, endpoint=EndpointCategory.HISTORICAL)
-                            self._rate_limiter.set_cooldown(wait, endpoint=EndpointCategory.HISTORICAL)
-                            logger.warning(
-                                f"Angel One rate limited (AB1021) on {symbol} "
-                                f"at {chunk_start.strftime('%Y-%m-%d')} "
-                                f"(attempt {attempt+1}/{max_retries}), waiting {wait}s..."
-                            )
-                            time.sleep(wait)
-                            if attempt == max_retries - 1:
-                                logger.error(
-                                    f"Angel One: chunk {chunk_start.strftime('%Y-%m-%d')} "
-                                    f"failed after {max_retries} retries (AB1021)"
+                        if self._is_rate_limit_error(err_msg=err_msg, err_code=err_code):
+                            if attempt < max_retries - 1:
+                                wait = min(1.0 + (1.0 * attempt), 2.5)
+                                self._apply_historical_rate_limit_cooldown(wait)
+                                logger.warning(
+                                    f"Angel One rate limited (AB1021) on {symbol} "
+                                    f"at {chunk_start.strftime('%Y-%m-%d')} "
+                                    f"(attempt {attempt+1}/{max_retries}), waiting {wait}s..."
                                 )
-                            continue  # Retry!
+                                time.sleep(wait)
+                                continue
+                            # Final retry exhausted: leave residual 15s cooldown active so outer callers abort retry storms
+                            self._apply_historical_rate_limit_cooldown(15.0)
+                            logger.error(
+                                f"Angel One: chunk {chunk_start.strftime('%Y-%m-%d')} "
+                                f"failed after {max_retries} retries (AB1021)"
+                            )
+                            break
 
                     # No data but no error, don't retry
                     break
 
                 except Exception as e:
                     err_msg = str(e)
-                    is_rate_limit = (
-                        "exceeding access rate" in err_msg.lower() or
-                        "access denied" in err_msg.lower() or
-                        "ab1021" in err_msg.lower() or
-                        "429" in err_msg or
-                        "too many requests" in err_msg.lower()
-                    )
-                    if is_rate_limit:
-                        wait = min(1.0 + (1.0 * attempt), 2.5)  # 1s, 2s fast backoff to prevent scan freeze
-                        self.rate_limiter.set_cooldown(wait, endpoint=EndpointCategory.HISTORICAL)
-                        self._rate_limiter.set_cooldown(wait, endpoint=EndpointCategory.HISTORICAL)
-                        logger.warning(
-                            f"Angel One rate limited on {symbol} "
-                            f"at {chunk_start.strftime('%Y-%m-%d')} "
-                            f"(attempt {attempt+1}/{max_retries}), waiting {wait}s..."
-                        )
-                        time.sleep(wait)
-                        if attempt == max_retries - 1:
+                    if self._is_rate_limit_error(err_msg=err_msg):
+                        if attempt < max_retries - 1:
+                            wait = min(1.0 + (1.0 * attempt), 2.5)
+                            self._apply_historical_rate_limit_cooldown(wait)
+                            logger.warning(
+                                f"Angel One rate limited on {symbol} "
+                                f"at {chunk_start.strftime('%Y-%m-%d')} "
+                                f"(attempt {attempt+1}/{max_retries}), waiting {wait}s..."
+                            )
+                            time.sleep(wait)
+                        else:
+                            # Final retry exhausted: keep 15s cooldown active for outer callers
+                            self._apply_historical_rate_limit_cooldown(15.0)
                             logger.error(
                                 f"Angel One: chunk {chunk_start.strftime('%Y-%m-%d')} "
                                 f"failed after {max_retries} retries"
                             )
+                            break
                     else:
                         logger.warning(f"Angel One fetch error at {chunk_start.strftime('%Y-%m-%d')}: {e}")
                         time.sleep(1)
@@ -411,12 +431,13 @@ class AngelOneFetcher:
             res = self._obj.getCandleData(params)
             if res and not res.get("status"):
                 code = str(res.get("errorcode", ""))
-                msg = str(res.get("message", "")).lower()
-                if code in ("AB1021", "AB1020") or "too many requests" in msg:
-                    self.rate_limiter.set_cooldown(20.0, endpoint=EndpointCategory.HISTORICAL)
-                    self._rate_limiter.set_cooldown(20.0, endpoint=EndpointCategory.HISTORICAL)
+                msg = str(res.get("message", ""))
+                if self._is_rate_limit_error(err_msg=msg, err_code=code):
+                    self._apply_historical_rate_limit_cooldown(20.0)
             return res
         except Exception as e:
+            if self._is_rate_limit_error(err_msg=str(e)):
+                self._apply_historical_rate_limit_cooldown(20.0)
             logger.warning(f"[AngelOneFetcher] getCandleData failed: {e}")
             return None
 

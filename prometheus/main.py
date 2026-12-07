@@ -2158,6 +2158,62 @@ class Prometheus:
 
         return out
 
+    @staticmethod
+    def _get_completed_intraday_df(
+        df: Optional[pd.DataFrame],
+        interval: str,
+        now_ist: Optional[datetime] = None,
+    ) -> Optional[pd.DataFrame]:
+        """Drop a live forming trailing intraday bar so strategies evaluate closed candles."""
+        if df is None or not isinstance(df, pd.DataFrame) or len(df) < 2 or "timestamp" not in df.columns:
+            return df
+        iv_l = str(interval or "").lower()
+        if iv_l in ("5minute", "5m"):
+            bar_sec = 300
+        elif iv_l in ("15minute", "15m"):
+            bar_sec = 900
+        elif iv_l in ("30minute", "30m"):
+            bar_sec = 1800
+        elif iv_l in ("60minute", "1h", "hour"):
+            bar_sec = 3600
+        else:
+            return df
+
+        try:
+            from prometheus.utils.indian_market import IST
+            raw_now = now_ist if now_ist is not None else datetime.now(IST)
+            ref_now_ts = pd.Timestamp(raw_now)
+            ref_now_ts = (
+                ref_now_ts.tz_localize(IST)
+                if ref_now_ts.tzinfo is None
+                else ref_now_ts.tz_convert(IST)
+            )
+
+            last_ts = pd.to_datetime(df["timestamp"].iloc[-1], errors="coerce")
+            if pd.isna(last_ts):
+                return df
+            bar_start = (
+                last_ts.tz_localize(IST)
+                if last_ts.tzinfo is None
+                else last_ts.tz_convert(IST)
+            )
+
+            elapsed = (ref_now_ts - bar_start).total_seconds()
+            if bar_start.date() == ref_now_ts.date() and 0.0 <= elapsed < (bar_sec - 15):
+                return df.iloc[:-1].copy().reset_index(drop=True)
+        except Exception:
+            pass
+        return df
+
+    @staticmethod
+    def _align_scan_anchor(scan_started_at: datetime, scan_interval_sec: int) -> datetime:
+        """Align 5m/15m scan cadence to candle boundaries (+5s buffer) to prevent drift."""
+        if scan_interval_sec not in (300, 900):
+            return scan_started_at
+        step_min = scan_interval_sec // 60
+        aligned_min = (scan_started_at.minute // step_min) * step_min
+        return scan_started_at.replace(minute=aligned_min, second=5, microsecond=0)
+
     def _get_intraday_signal_for_execution(
         self,
         symbol: str,
@@ -2190,9 +2246,12 @@ class Prometheus:
                 self._latest_intra_dfs = {}
             if intra_df is not None and not intra_df.empty:
                 self._latest_intra_dfs[symbol] = intra_df
+            eval_intra_df = self._get_completed_intraday_df(intra_df, bar_interval)
+
             df_1h = None
             try:
-                df_1h = self.data.fetch_historical(symbol, interval="60minute", days=5, force_refresh=False)
+                # Fetch 15 calendar days (~75 1H bars) for full EMA50 convergence on 60m HTF checks
+                df_1h = self.data.fetch_historical(symbol, interval="60minute", days=15, force_refresh=False)
             except Exception as e:
                 logger.debug(f"Could not fetch 1H data for {symbol}: {e}")
 
@@ -2222,27 +2281,44 @@ class Prometheus:
                 except Exception as syn_e:
                     logger.debug(f"Could not synthesize 1H bars for {symbol}: {syn_e}")
 
-            # Fetch options chain / OI telemetry upfront for Check G (OI Wall Veto) & Check F (Option Volume)
+            # Fetch options chain / OI / GEX telemetry ONCE per symbol per scan and reuse downstream
             oi_data = None
             atm_option_vol = 0.0
             prefetched_chain = None
+            prefetched_oi_res = None
+            prefetched_comm_ratio = None
+            prefetched_net_gex = None
+            prefetched_zgl = None
+            prefetched_gamma_regime = "NEUTRAL"
             try:
                 spot_est = float(intra_df["close"].iloc[-1]) if intra_df is not None and not intra_df.empty else 0.0
                 if spot_est > 0:
-                    prefetched_chain = self.data.fetch_options_chain(symbol)
-                    if prefetched_chain is not None and not prefetched_chain.empty and hasattr(self, "oi_analyzer") and self.oi_analyzer:
-                        oi_res = self.oi_analyzer.analyze(prefetched_chain, spot_est)
-                        if oi_res and "metrics" in oi_res:
-                            oi_data = oi_res["metrics"]
-                            atm_option_vol = float(oi_data.get("atm_option_volume", 0.0) or 0.0)
+                    fetched_chain = self.data.fetch_options_chain(symbol)
+                    if isinstance(fetched_chain, pd.DataFrame) and not fetched_chain.empty:
+                        prefetched_chain = fetched_chain
+                        if hasattr(self, "oi_analyzer") and self.oi_analyzer:
+                            prefetched_oi_res = self.oi_analyzer.analyze(prefetched_chain, spot_est)
+                            if prefetched_oi_res and "metrics" in prefetched_oi_res:
+                                oi_data = prefetched_oi_res["metrics"]
+                                atm_option_vol = float(oi_data.get("atm_option_volume", 0.0) or 0.0)
+                                prefetched_comm_ratio = oi_data.get("commitment_ratio")
+                        if hasattr(self, "gamma_engine") and self.gamma_engine:
+                            gex_pre = self.gamma_engine.calculate_gex(prefetched_chain, spot_est, symbol)
+                            if gex_pre:
+                                prefetched_net_gex = float(gex_pre.get("net_gex", 0.0) or 0.0)
+                                prefetched_zgl = gex_pre.get("zgl")
+                                prefetched_gamma_regime = (
+                                    gex_pre.get("gamma_regime")
+                                    or gex_pre.get("regime", "LONG_GAMMA" if prefetched_net_gex >= 0 else "SHORT_GAMMA")
+                                )
             except Exception as oi_err:
-                logger.debug(f"OI pre-fetch error for {symbol}: {oi_err}")
+                logger.debug(f"OI/GEX pre-fetch error for {symbol}: {oi_err}")
 
             pa_sig = None
             is_exp = is_weekly_expiry_day(symbol)
-            if allow_option_buying and intra_df is not None and not intra_df.empty and len(intra_df) >= 15:
+            if allow_option_buying and eval_intra_df is not None and not eval_intra_df.empty and len(eval_intra_df) >= 15:
                 pa_sig = self._pa_momentum_scanner.evaluate_bar(
-                    intra_df, symbol=symbol, is_expiry_day=is_exp, df_1h=df_1h, golden_mode=True,
+                    eval_intra_df, symbol=symbol, is_expiry_day=is_exp, df_1h=df_1h, golden_mode=True,
                     oi_data=oi_data, atm_option_volume=atm_option_vol
                 )
 
@@ -2303,25 +2379,26 @@ class Prometheus:
                         )
                         opt_ltp = 0.0
 
-                    # 1. Institutional Commitment Ratio & Net Gamma Exposure (GEX / ZGL)
-                    comm_ratio = None
-                    net_gex = 0.0
-                    zgl_val = None
-                    gamma_regime = "NEUTRAL"
-                    res_oi = None
-                    try:
-                        chain_data = self.data.fetch_options_chain(symbol)
-                        if chain_data is not None and not chain_data.empty:
-                            if hasattr(self, "oi_analyzer"):
-                                res_oi = self.oi_analyzer.analyze(chain_data, spot_price)
-                                comm_ratio = res_oi.get("metrics", {}).get("commitment_ratio")
-                            if hasattr(self, "gamma_engine"):
-                                gex_res = self.gamma_engine.calculate_gex(chain_data, spot_price, symbol)
-                                net_gex = float(gex_res.get("net_gex", 0.0) or 0.0)
-                                zgl_val = gex_res.get("zgl")
-                                gamma_regime = gex_res.get("gamma_regime") or gex_res.get("regime", "LONG_GAMMA" if net_gex >= 0 else "SHORT_GAMMA")
-                    except Exception as e:
-                        logger.debug(f"Option chain / GEX analysis error for {symbol}: {e}")
+                    # 1. Institutional Commitment Ratio & Net Gamma Exposure (reuse prefetched telemetry)
+                    comm_ratio = prefetched_comm_ratio
+                    net_gex = float(prefetched_net_gex) if prefetched_net_gex is not None else 0.0
+                    zgl_val = prefetched_zgl
+                    gamma_regime = prefetched_gamma_regime
+                    res_oi = prefetched_oi_res
+                    if prefetched_chain is None or (prefetched_net_gex is None and res_oi is None):
+                        try:
+                            chain_data = prefetched_chain if prefetched_chain is not None else self.data.fetch_options_chain(symbol)
+                            if isinstance(chain_data, pd.DataFrame) and not chain_data.empty:
+                                if res_oi is None and hasattr(self, "oi_analyzer") and self.oi_analyzer:
+                                    res_oi = self.oi_analyzer.analyze(chain_data, spot_price)
+                                    comm_ratio = res_oi.get("metrics", {}).get("commitment_ratio")
+                                if prefetched_net_gex is None and hasattr(self, "gamma_engine") and self.gamma_engine:
+                                    gex_res = self.gamma_engine.calculate_gex(chain_data, spot_price, symbol)
+                                    net_gex = float(gex_res.get("net_gex", 0.0) or 0.0)
+                                    zgl_val = gex_res.get("zgl")
+                                    gamma_regime = gex_res.get("gamma_regime") or gex_res.get("regime", "LONG_GAMMA" if net_gex >= 0 else "SHORT_GAMMA")
+                        except Exception as e:
+                            logger.debug(f"Option chain / GEX analysis error for {symbol}: {e}")
 
                     pa_sig["commitment_ratio"] = comm_ratio
                     pa_sig["net_gex"] = net_gex
@@ -2337,7 +2414,7 @@ class Prometheus:
                     cached_d_atr = self._get_cached_daily_atr(symbol)
 
                     is_vetoed, veto_reason, micro_telemetry = self._microstructure_filter.evaluate_all_vetoes(
-                        df_15m=intra_df,
+                        df_15m=eval_intra_df if eval_intra_df is not None else intra_df,
                         signal=pa_sig,
                         symbol=symbol,
                         oi_data=res_oi,
@@ -2600,23 +2677,25 @@ class Prometheus:
                         require_macro_trend=bool(cs_cfg.get("require_macro_trend", False)),
                     )
 
-                curr_net_gex = None
-                curr_zgl = None
-                curr_commitment = None
-                chain_data = None
-                try:
-                    chain_data = self.data.fetch_options_chain(symbol)
-                    spot_px = float(intra_df["close"].iloc[-1]) if intra_df is not None and not intra_df.empty else 0
-                    if chain_data is not None and not chain_data.empty and spot_px > 0:
-                        if hasattr(self, "gamma_engine"):
-                            gex_res = self.gamma_engine.calculate_gex(chain_data, spot_px, symbol)
-                            curr_net_gex = gex_res.get("net_gex")
-                            curr_zgl = gex_res.get("zgl")
-                        if hasattr(self, "oi_analyzer"):
-                            res_oi = self.oi_analyzer.analyze(chain_data, spot_px)
-                            curr_commitment = res_oi.get("metrics", {}).get("commitment_ratio")
-                except Exception as telemetry_err:
-                    logger.debug(f"Pre-spread GEX/OI telemetry check failed for {symbol}: {telemetry_err}")
+                curr_net_gex = prefetched_net_gex
+                curr_zgl = prefetched_zgl
+                curr_commitment = prefetched_comm_ratio
+                chain_data = prefetched_chain
+                if chain_data is None:
+                    try:
+                        fetched_cs_chain = self.data.fetch_options_chain(symbol)
+                        spot_px = float(intra_df["close"].iloc[-1]) if intra_df is not None and not intra_df.empty else 0
+                        if isinstance(fetched_cs_chain, pd.DataFrame) and not fetched_cs_chain.empty and spot_px > 0:
+                            chain_data = fetched_cs_chain
+                            if hasattr(self, "gamma_engine") and self.gamma_engine:
+                                gex_res = self.gamma_engine.calculate_gex(chain_data, spot_px, symbol)
+                                curr_net_gex = gex_res.get("net_gex")
+                                curr_zgl = gex_res.get("zgl")
+                            if hasattr(self, "oi_analyzer") and self.oi_analyzer:
+                                res_oi = self.oi_analyzer.analyze(chain_data, spot_px)
+                                curr_commitment = res_oi.get("metrics", {}).get("commitment_ratio")
+                    except Exception as telemetry_err:
+                        logger.debug(f"Pre-spread GEX/OI telemetry check failed for {symbol}: {telemetry_err}")
 
                 stopped_set = set()
                 if hasattr(self, "_today_stopped_out_symbol_directions"):
@@ -2624,9 +2703,10 @@ class Prometheus:
                 if self.paper_capture and hasattr(self.paper_capture, "_today_stopped_out_symbol_directions"):
                     stopped_set.update(self.paper_capture._today_stopped_out_symbol_directions)
 
-                if intra_df is not None and not intra_df.empty and len(intra_df) >= 15:
+                cs_eval_df = eval_intra_df if eval_intra_df is not None else intra_df
+                if cs_eval_df is not None and not cs_eval_df.empty and len(cs_eval_df) >= 15:
                     cs_sig = self._credit_spread_strategy.evaluate_spread(
-                        intra_df,
+                        cs_eval_df,
                         symbol=symbol,
                         capital=self.initial_capital,
                         option_chain=getattr(self.data, "angelone_options", None),
@@ -5871,7 +5951,7 @@ class Prometheus:
                             f"{symbol} {strat} (score={score:.1f}) -> TradeID={shadow_trade_id or 'tracked'}"
                         )
 
-                _last_scan_time = now
+                _last_scan_time = self._align_scan_anchor(now, scan_interval)
 
                 # ── AFTER HOURS: daily summary + slow sleep ──
                 if current_time >= dtime(16, 0):

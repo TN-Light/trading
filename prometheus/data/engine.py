@@ -933,13 +933,13 @@ class DataEngine:
                 is_live_trading_hours=is_live_trading_hours,
                 is_intraday_bar=is_intraday_bar,
                 today_d=today_d,
-                max_ttl=900.0,
+                max_ttl=1080.0,
                 require_today_bar=True,
             )
             if grace_hit is not None:
                 logger.warning(
                     f"Transient live fetch failure for {symbol} ({interval}, {days}d); "
-                    f"serving same-day cached batch (<900s old, {len(grace_hit)} bars) "
+                    f"serving same-day cached batch (<1080s old, {len(grace_hit)} bars) "
                     f"instead of empty DataFrame."
                 )
                 return grace_hit
@@ -952,7 +952,7 @@ class DataEngine:
 
     def _fetch_angelone_candle_data(self, params: dict) -> Optional[dict]:
         """Fetch raw Angel One candle data via the HISTORICAL rate-limiter bucket."""
-        if not self.angelone:
+        if not self.angelone or self._is_angelone_historical_cooldown():
             return None
         from prometheus.data.rate_limiter import EndpointCategory, PriorityTier
 

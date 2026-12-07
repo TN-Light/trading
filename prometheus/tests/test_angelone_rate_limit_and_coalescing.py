@@ -273,3 +273,171 @@ def test_fetch_with_retry_skips_outer_retry_when_angelone_in_historical_cooldown
     assert res.empty
     assert attempts["count"] == 1
     assert elapsed < 0.5
+
+
+def test_get_candle_data_waf_access_denied_exception_triggers_20s_cooldown():
+    """WAF JSON-parse exception containing 'exceeding access rate' must trigger 20s HISTORICAL cooldown."""
+    from prometheus.data.angelone_fetcher import SmartAPIRateLimiter
+
+    limiter = PrioritizedTokenBucketLimiter()
+    fake_obj = MagicMock()
+    fake_obj.getCandleData.side_effect = Exception(
+        "Couldn't parse the JSON response received from the server: b'Access denied because of exceeding access rate'"
+    )
+
+    fetcher = AngelOneFetcher.__new__(AngelOneFetcher)
+    fetcher.rate_limiter = limiter
+    fetcher._rate_limiter = SmartAPIRateLimiter(delay_between_calls=0.0, limiter=limiter)
+    fetcher._obj = fake_obj
+    fetcher._ensure_connected = MagicMock(return_value=True)
+
+    de = _make_engine_with_fake_angelone(fake_fetcher=fetcher)
+
+    res = fetcher.get_candle_data({"symboltoken": "99926004"})
+    assert res is None
+    assert limiter.is_in_cooldown(EndpointCategory.HISTORICAL) is True
+    assert limiter.get_remaining_cooldown(EndpointCategory.HISTORICAL) > 15.0
+
+    # Engine candle helper must immediately short-circuit while HISTORICAL cooldown is active
+    fake_obj.getCandleData.reset_mock()
+    assert de._fetch_angelone_candle_data({"symboltoken": "99926004"}) is None
+    assert fake_obj.getCandleData.call_count == 0
+
+
+def test_fetch_historical_exhausted_rate_limit_leaves_cooldown_for_engine_abort(monkeypatch):
+    """Final exhausted rate-limit retry in fetch_historical must keep cooldown active for engine abort."""
+    from prometheus.data.angelone_fetcher import SmartAPIRateLimiter
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    monkeypatch.setattr("prometheus.data.angelone_fetcher.time.sleep", lambda s: None)
+
+    limiter = PrioritizedTokenBucketLimiter()
+    fake_obj = MagicMock()
+    fake_obj.getCandleData.side_effect = Exception(
+        "Couldn't parse the JSON response received from the server: b'Access denied because of exceeding access rate'"
+    )
+
+    fetcher = AngelOneFetcher.__new__(AngelOneFetcher)
+    fetcher.rate_limiter = limiter
+    fetcher._rate_limiter = SmartAPIRateLimiter(delay_between_calls=0.0, limiter=limiter)
+    fetcher._obj = fake_obj
+    fetcher._ensure_connected = MagicMock(return_value=True)
+
+    de = _make_engine_with_fake_angelone(fake_fetcher=fetcher)
+    de.fetch_retries = 2
+
+    df = de._fetch_with_retry("angelone", "NIFTY BANK", "2026-12-02", "2026-12-07", "15minute", 5)
+
+    assert df.empty
+    # Must invoke getCandleData only during the first outer try (2 internal attempts), NOT 2x2=4
+    assert fake_obj.getCandleData.call_count == 2
+    assert de._is_angelone_historical_cooldown() is True
+
+
+def test_main_completed_candle_drops_live_forming_bar_and_aligns_scan_clock():
+    """Live forming bar (< bar duration - 15s) must drop so strategies evaluate closed candles."""
+    from prometheus.main import Prometheus
+
+    bars = _make_ohlcv_df(
+        [
+            datetime(2026, 12, 7, 9, 15),
+            datetime(2026, 12, 7, 9, 30),
+            datetime(2026, 12, 7, 9, 45),
+            datetime(2026, 12, 7, 10, 0),
+        ]
+    )
+
+    # At 10:00:35 IST, 10:00 bar is only 35s old -> must drop to 09:45 completed bar
+    trimmed = Prometheus._get_completed_intraday_df(
+        bars, "15minute", now_ist=IST.localize(datetime(2026, 12, 7, 10, 0, 35))
+    )
+    assert len(trimmed) == 3
+    assert pd.to_datetime(trimmed.iloc[-1]["timestamp"]).strftime("%H:%M") == "09:45"
+
+    # At 10:14:50 IST or on a historical date, trailing bar is closed/historical -> preserved
+    closed = Prometheus._get_completed_intraday_df(
+        bars, "15minute", now_ist=IST.localize(datetime(2026, 12, 7, 10, 14, 50))
+    )
+    assert len(closed) == 4
+    historical = Prometheus._get_completed_intraday_df(
+        bars, "15minute", now_ist=IST.localize(datetime(2026, 12, 8, 10, 0, 35))
+    )
+    assert len(historical) == 4
+
+    # Also test tz-naive now_ist localization handles pytz +05:30 cleanly without LMT +05:53 offset bugs
+    trimmed_naive = Prometheus._get_completed_intraday_df(
+        bars, "15minute", now_ist=datetime(2026, 12, 7, 10, 0, 35)
+    )
+    assert len(trimmed_naive) == 3
+
+    # Scan clock alignment: prevents mid-day restart and execution latency drift
+    anchor_mid = Prometheus._align_scan_anchor(IST.localize(datetime(2026, 12, 7, 13, 12, 40)), 900)
+    assert anchor_mid.strftime("%H:%M:%S") == "13:00:05"
+    anchor_lag = Prometheus._align_scan_anchor(IST.localize(datetime(2026, 12, 7, 13, 15, 45)), 900)
+    assert anchor_lag.strftime("%H:%M:%S") == "13:15:05"
+
+
+def test_get_intraday_signal_fetches_60m_15days_and_single_options_chain_once():
+    """Intraday evaluation must request >= 15d of 1H bars for EMA50 and reuse a single options chain fetch."""
+    from prometheus.main import Prometheus
+
+    prom = Prometheus.__new__(Prometheus)
+    prom.mode = "paper"
+    prom.initial_capital = 100000.0
+    prom._paper_capture = None
+    prom._latest_intra_dfs = {}
+
+    now_live = IST.localize(datetime(2026, 12, 7, 10, 0, 25))
+    timestamps = [datetime(2026, 12, 6, 14, 0) + timedelta(minutes=15 * i) for i in range(15)]
+    timestamps.extend([
+        datetime(2026, 12, 7, 9, 15),
+        datetime(2026, 12, 7, 9, 30),
+        datetime(2026, 12, 7, 9, 45),
+        datetime(2026, 12, 7, 10, 0),  # incomplete forming bar
+    ])
+    df_intra = _make_ohlcv_df(timestamps, base_price=25700.0)
+    df_1h = _make_ohlcv_df(
+        [datetime(2026, 12, 1, 9, 15) + timedelta(hours=i) for i in range(60)],
+        base_price=25600.0,
+    )
+    chain_df = pd.DataFrame(
+        [
+            {"strike": 25750.0, "option_type": "CE", "ltp": 110.0, "oi": 100000, "oi_change": 5000, "volume": 50000, "iv": 13.0, "delta": 0.5, "gamma": 0.001},
+            {"strike": 25750.0, "option_type": "PE", "ltp": 105.0, "oi": 120000, "oi_change": 15000, "volume": 60000, "iv": 13.5, "delta": -0.5, "gamma": 0.001},
+        ]
+    )
+
+    hist_calls = []
+    prom.data = MagicMock()
+    prom.data.fetch_intraday.return_value = df_intra
+    prom.data.fetch_historical.side_effect = lambda sym, **kw: hist_calls.append((sym, kw)) or df_1h
+    prom.data.fetch_options_chain.return_value = chain_df
+    prom.data.get_vix.return_value = 15.0
+
+    prom.oi_analyzer = MagicMock()
+    prom.oi_analyzer.analyze.return_value = {"metrics": {"atm_option_volume": 60000, "commitment_ratio": 1.2}}
+    prom.gamma_engine = MagicMock()
+    prom.gamma_engine.calculate_gex.return_value = {"net_gex": -5e9, "zgl": 25700.0, "gamma_regime": "SHORT_GAMMA"}
+
+    seen_eval_last_ts = []
+    prom._pa_momentum_scanner = MagicMock()
+    prom._pa_momentum_scanner.evaluate_bar.side_effect = lambda df, **kw: (
+        seen_eval_last_ts.append(pd.to_datetime(df.iloc[-1]["timestamp"]).strftime("%H:%M")) or None
+    )
+    prom._credit_spread_strategy = MagicMock()
+    prom._credit_spread_strategy.evaluate_spread.return_value = None
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now_live if tz is None else now_live.astimezone(tz)
+
+    with patch("prometheus.main.datetime", FixedDatetime):
+        prom._get_intraday_signal_for_execution("NIFTY 50", "15minute", False)
+
+    assert len(hist_calls) == 1
+    assert hist_calls[0][1].get("interval") == "60minute"
+    assert hist_calls[0][1].get("days", 0) >= 15
+    assert prom.data.fetch_options_chain.call_count == 1
+    assert seen_eval_last_ts == ["09:45"]  # dropped 10:00 infant forming bar!
+
