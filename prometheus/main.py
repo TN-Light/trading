@@ -5388,6 +5388,26 @@ class Prometheus:
                 pass
         return syms
 
+    def _clear_daily_state_keys(self, key_defaults: Dict[str, Any], mode_label: str) -> None:
+        """Persist empty defaults for a session's daily state keys once on reset."""
+        for key, default_val in key_defaults.items():
+            self._set_daily_state(key, default_val)
+        self._session_trend_day_detected = False
+        self._reset_intraday_guardrail_audit(mode_label)
+
+    def _refresh_session_feeds(self) -> None:
+        """Reconnect Telegram and refresh broker WebSocket tokens across date rollover/sleep."""
+        try:
+            self.telegram.reconnect()
+        except Exception:
+            pass
+        if hasattr(self.data, "stop_websocket_feed") and hasattr(self.data, "start_websocket_feed"):
+            try:
+                self.data.stop_websocket_feed()
+                self.data.start_websocket_feed()
+            except Exception as e:
+                logger.debug(f"Session feed refresh error: {e}")
+
     def run_intraday_mode(self, interval_seconds: int = 180):
         """
         Intraday trading — continuous scanning during market hours.
@@ -5508,17 +5528,48 @@ class Prometheus:
         pilot_force_square_off = bool(pilot_cfg.get("force_square_off_on_breach", True))
         _session_peak_equity = self._get_current_equity()
         self._reset_intraday_guardrail_audit(mode_label)
+        _active_session_date = datetime.now().date()
+        _premarket_reset_done_date = None
 
         while self.running:
             try:
                 now = datetime.now()
+                cur_date = now.date()
+                current_time = now.time()
 
-                if not is_trading_day(now.date()):
+                date_rolled = (cur_date != _active_session_date)
+                if date_rolled or (current_time < dtime(9, 15) and _premarket_reset_done_date != cur_date):
+                    _active_session_date = cur_date
+                    _premarket_reset_done_date = cur_date
+                    _today_traded_symbols.clear()
+                    _today_traded_instruments.clear()
+                    self._today_traded_instruments = set()
+                    _intraday_trades_today = 0
+                    _did_square_off = False
+                    _last_scan_time = None
+                    _last_feed_bars_time = None
+                    _did_send_daily_summary = False
+                    _guardrail_breached = False
+                    _guardrail_reason = ""
+                    _did_send_reset_start_msg = False
+                    _session_peak_equity = self._get_current_equity()
+                    self._clear_daily_state_keys({
+                        "dry_today_traded_symbols": set(),
+                        "dry_today_traded_instruments": set(),
+                        "dry_intraday_trades_today": 0,
+                        "dry_did_square_off": False,
+                        "dry_did_send_daily_summary": False,
+                        "dry_guardrail_breached": False,
+                        "dry_guardrail_reason": "",
+                        "dry_did_send_reset_start_msg": False,
+                    }, mode_label)
+                    if date_rolled:
+                        self._refresh_session_feeds()
+
+                if not is_trading_day(cur_date):
                     self.dashboard.show_status_line(f"{mode_label}: Holiday. Waiting...")
                     time.sleep(60)
                     continue
-
-                current_time = now.time()
 
                 if current_time >= dtime(9, 15) and not _did_send_reset_start_msg:
                     sent = self._send_intraday_reset_start_message(mode_label, intraday_cfg)
@@ -5549,28 +5600,8 @@ class Prometheus:
                             _did_square_off = True
                             self._set_daily_state("dry_did_square_off", True)
 
-                # Pre-market reset
+                # Pre-market idle (daily state already reset above)
                 if current_time < dtime(9, 15):
-                    _today_traded_symbols.clear()
-                    self._set_daily_state("dry_today_traded_symbols", set())
-                    _today_traded_instruments.clear()
-                    self._set_daily_state("dry_today_traded_instruments", set())
-                    self._today_traded_instruments = set()
-                    _intraday_trades_today = 0
-                    self._set_daily_state("dry_intraday_trades_today", 0)
-                    _did_square_off = False
-                    self._set_daily_state("dry_did_square_off", False)
-                    _last_scan_time = None
-                    _did_send_daily_summary = False
-                    self._set_daily_state("dry_did_send_daily_summary", False)
-                    _guardrail_breached = False
-                    self._set_daily_state("dry_guardrail_breached", False)
-                    _guardrail_reason = ""
-                    self._set_daily_state("dry_guardrail_reason", "")
-                    _did_send_reset_start_msg = False
-                    self._set_daily_state("dry_did_send_reset_start_msg", False)
-                    _session_peak_equity = self._get_current_equity()
-                    self._reset_intraday_guardrail_audit(mode_label)
                     self.dashboard.show_status_line(
                         f"{mode_label}: Pre-market. Scan starts at {_scan_start_str}."
                     )
@@ -6290,6 +6321,8 @@ class Prometheus:
         _did_send_daily_summary = self._get_daily_state("live_did_send_daily_summary", False)
         _swing_traded_symbols = self._get_daily_state("live_swing_traded_symbols", set())
         _consecutive_errors = 0
+        _active_session_date = datetime.now().date()
+        _premarket_reset_done_date = None
 
         # Dynamic Schedule Config
         _idx_scan_times = []
@@ -6311,14 +6344,48 @@ class Prometheus:
         while self.running:
             try:
                 now = datetime.now()
+                cur_date = now.date()
+                current_time = now.time()
 
-                if not is_trading_day(now.date()):
+                date_rolled = (cur_date != _active_session_date)
+                if date_rolled or (current_time < dtime(9, 15) and _premarket_reset_done_date != cur_date):
+                    _active_session_date = cur_date
+                    _premarket_reset_done_date = cur_date
+                    _intra_traded_symbols.clear()
+                    _today_traded_instruments.clear()
+                    self._today_traded_instruments = set()
+                    _intra_trades_today = 0
+                    _did_square_off = False
+                    _last_intra_scan = None
+                    _intra_guardrail_breached = False
+                    _intra_guardrail_reason = ""
+                    _intra_session_peak_equity = self._get_current_equity()
+                    _completed_index_scans.clear()
+                    _completed_stock_scans.clear()
+                    _did_send_daily_summary = False
+                    _swing_traded_symbols.clear()
+                    _did_send_reset_start_msg = False
+                    self._clear_daily_state_keys({
+                        "live_intra_traded_symbols": set(),
+                        "live_today_traded_instruments": set(),
+                        "live_intra_trades_today": 0,
+                        "live_did_square_off": False,
+                        "live_intra_guardrail_breached": False,
+                        "live_intra_guardrail_reason": "",
+                        "live_completed_index_scans": set(),
+                        "live_completed_stock_scans": set(),
+                        "live_did_send_daily_summary": False,
+                        "live_swing_traded_symbols": set(),
+                        "live_did_send_reset_start_msg": False,
+                    }, mode_label)
+                    if date_rolled:
+                        self._refresh_session_feeds()
+
+                if not is_trading_day(cur_date):
                     self.telegram.reconnect()
                     self.dashboard.show_status_line(f"{mode_label}: Holiday. Waiting...")
                     time.sleep(60)
                     continue
-
-                current_time = now.time()
 
                 if current_time >= dtime(9, 15) and not _did_send_reset_start_msg:
                     sent = self._send_intraday_reset_start_message(mode_label, intraday_cfg)
@@ -6349,34 +6416,8 @@ class Prometheus:
                             _did_square_off = True
                             self._set_daily_state("live_did_square_off", True)
 
-                # Pre-market reset
+                # Pre-market idle (daily state already reset above)
                 if current_time < dtime(9, 15):
-                    _intra_traded_symbols.clear()
-                    self._set_daily_state("live_intra_traded_symbols", set())
-                    _today_traded_instruments.clear()
-                    self._set_daily_state("live_today_traded_instruments", set())
-                    self._today_traded_instruments = set()
-                    _intra_trades_today = 0
-                    self._set_daily_state("live_intra_trades_today", 0)
-                    _did_square_off = False
-                    self._set_daily_state("live_did_square_off", False)
-                    _last_intra_scan = None
-                    _intra_guardrail_breached = False
-                    self._set_daily_state("live_intra_guardrail_breached", False)
-                    _intra_guardrail_reason = ""
-                    self._set_daily_state("live_intra_guardrail_reason", "")
-                    _intra_session_peak_equity = self._get_current_equity()
-                    _completed_index_scans.clear()
-                    self._set_daily_state("live_completed_index_scans", set())
-                    _completed_stock_scans.clear()
-                    self._set_daily_state("live_completed_stock_scans", set())
-                    _did_send_daily_summary = False
-                    self._set_daily_state("live_did_send_daily_summary", False)
-                    _swing_traded_symbols.clear()
-                    self._set_daily_state("live_swing_traded_symbols", set())
-                    _did_send_reset_start_msg = False
-                    self._set_daily_state("live_did_send_reset_start_msg", False)
-                    self._reset_intraday_guardrail_audit(mode_label)
                     # Retry Telegram if it failed at startup
                     self.telegram.reconnect()
                     self.dashboard.show_status_line(
@@ -11826,6 +11867,8 @@ def main():
         try:
             global _singleton_socket
             _singleton_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                _singleton_socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             _singleton_socket.bind(("127.0.0.1", 9999))
             _singleton_socket.listen(1)
         except socket.error:

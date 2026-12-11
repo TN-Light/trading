@@ -1197,7 +1197,7 @@ class DataEngine:
                             timeout=5.0,
                         )
                     if acquired:
-                        result = obj.ltpData("NSE", "INDIA VIX", "99926004")
+                        result = obj.ltpData("NSE", "India VIX", "99926017")
                         if isinstance(result, dict):
                             if result.get("status") and result.get("data"):
                                 ltp = float(result["data"].get("ltp", 0.0) or 0.0)
@@ -1280,7 +1280,7 @@ class DataEngine:
                 from datetime import timedelta
                 params = {
                     "exchange": "NSE",
-                    "symboltoken": "99926004",  # INDIA VIX
+                    "symboltoken": "99926017",  # INDIA VIX (OpenAPIScripMaster)
                     "interval": "ONE_DAY",
                     "fromdate": (now - timedelta(days=90)).strftime("%Y-%m-%d 09:15"),
                     "todate": now.strftime("%Y-%m-%d 15:40"),

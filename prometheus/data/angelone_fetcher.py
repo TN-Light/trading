@@ -45,7 +45,7 @@ class AngelOneFetcher:
         "SENSEX": "99919000",       # BSE
         "NIFTY FIN SERVICE": "99926037",
         "NIFTY MIDCAP SELECT": "99926074",
-        "INDIA VIX": "99926004",
+        "INDIA VIX": "99926017",
     }
 
     # Angel One symbol tokens for NSE equities (F&O stocks)
@@ -195,11 +195,12 @@ class AngelOneFetcher:
         return None
 
     def _ensure_connected(self) -> bool:
-        """Ensure we have a valid session (re-login if >6 hours old)."""
+        """Ensure we have a valid session (re-login if >6 hours old or date rolled over)."""
         with self._lock:
+            now = datetime.now()
             if self._obj is None or self._login_time is None:
                 return self._login()
-            if (datetime.now() - self._login_time).total_seconds() > 6 * 3600:
+            if (now - self._login_time).total_seconds() > 6 * 3600 or self._login_time.date() != now.date():
                 return self._login()
             return True
 
@@ -312,6 +313,14 @@ class AngelOneFetcher:
                             f"Angel One: HISTORICAL rate-limiter timeout/cooldown active on {symbol}, aborting chunk"
                         )
                         break
+                    # Pacing floor across back-to-back getCandleData calls (disabled in 0-delay mocks)
+                    rl_legacy = getattr(self, "_rate_limiter", None)
+                    if getattr(self.rate_limiter, "delay", 0.0) > 0.0 and getattr(rl_legacy, "delay", 1.0) > 0.0:
+                        last_ts = getattr(self, "_last_hist_call_mono", 0.0)
+                        gap = time.monotonic() - last_ts
+                        if 0.0 <= gap < 0.70:
+                            time.sleep(0.70 - gap)
+                    self._last_hist_call_mono = time.monotonic()
                     result = self._obj.getCandleData(params)
 
                     if result and result.get("status") and result.get("data"):

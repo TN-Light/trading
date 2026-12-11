@@ -3,37 +3,24 @@ setlocal enableextensions
 
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+set "TASK_NAME=PrometheusSignalService"
 set "VBS_PATH=%ROOT%\prometheus_service.vbs"
-set "RUN_KEY=HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
-set "RUN_VALUE=PrometheusSignalService"
-set "RUN_CMD=C:\Windows\System32\wscript.exe %VBS_PATH%"
 
-set "RUNKEY_OK=0"
-
-echo Registering auto-start for PROMETHEUS...
+echo Registering Windows Task Scheduler auto-start for PROMETHEUS...
 echo Workspace: %ROOT%
 
-reg add "%RUN_KEY%" /v "%RUN_VALUE%" /t REG_SZ /d "%RUN_CMD%" /f >nul 2>&1
-if errorlevel 1 goto runkey_fail
-set "RUNKEY_OK=1"
-echo [OK] HKCU Run key created for current user.
-goto runkey_done
-:runkey_fail
-echo [WARN] Could not create HKCU Run key fallback.
-:runkey_done
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $act = New-ScheduledTaskAction -Execute 'C:\Windows\System32\wscript.exe' -Argument ('\"' + $env:VBS_PATH + '\"') -WorkingDirectory $env:ROOT; $trg = New-ScheduledTaskTrigger -AtLogOn -User ($env:USERDOMAIN + '\' + $env:USERNAME); $stg = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); Register-ScheduledTask -TaskName $env:TASK_NAME -Action $act -Trigger $trg -Settings $stg -Description 'PROMETHEUS automated intraday paper daemon (runs outside Antigravity on laptop startup/logon)' -Force | Out-Null; Write-Output '[OK] Scheduled Task registered.'"
+if errorlevel 1 goto task_fail
+
+:: Clean up legacy duplicate auto-start entries so only Task Scheduler launches the daemon
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "PrometheusSignalService" /f >nul 2>&1
+if exist "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Prometheus.lnk" del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Prometheus.lnk" >nul 2>&1
 
 echo.
-echo Summary:
-if "%RUNKEY_OK%"=="1" echo - HKCU Run key: READY
-if "%RUNKEY_OK%"=="0" echo - HKCU Run key: NOT READY
-
-if "%RUNKEY_OK%"=="0" goto all_failed
-echo.
-echo SUCCESS: The auto-start method is active.
-goto end_msg
-:all_failed
-echo.
-echo FAILED: No auto-start method could be registered.
-echo Try running this script as Administrator.
-:end_msg
+echo SUCCESS: Task Scheduler "%TASK_NAME%" is active (battery-safe, standalone, single-instance).
 exit /b 0
+
+:task_fail
+echo.
+echo FAILED: Could not register Windows Task Scheduler task "%TASK_NAME%".
+exit /b 1

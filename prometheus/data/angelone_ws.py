@@ -50,7 +50,7 @@ CORE_INDEX_SUBSCRIPTIONS: Dict[str, Tuple[int, str, str]] = {
     # token -> (exchangeType, prometheus_symbol, exchange_str)
     "99926000": (NSE_CM, "NIFTY 50", "NSE"),
     "99926009": (NSE_CM, "NIFTY BANK", "NSE"),
-    "99926004": (NSE_CM, "INDIA VIX", "NSE"),
+    "99926017": (NSE_CM, "INDIA VIX", "NSE"),
     "99919000": (BSE_CM, "SENSEX", "BSE"),
 }
 
@@ -59,7 +59,7 @@ SYMBOL_TO_TOKEN: Dict[str, str] = {
     "NIFTY": "99926000",
     "NIFTY BANK": "99926009",
     "BANKNIFTY": "99926009",
-    "INDIA VIX": "99926004",
+    "INDIA VIX": "99926017",
     "SENSEX": "99919000",
 }
 
@@ -552,7 +552,7 @@ class AngelOneWebSocketFeed:
 
     def get_live_vix(self, max_age: float = 120.0) -> Optional[float]:
         """Return fresh WebSocket INDIA VIX level if within valid sanity bounds."""
-        entry = self.micro_cache.get("99926004", max_age=max_age)
+        entry = self.micro_cache.get("99926017", max_age=max_age)
         if entry is not None and entry.source == "websocket" and 5.0 < entry.price < 100.0:
             return float(entry.price)
         return None

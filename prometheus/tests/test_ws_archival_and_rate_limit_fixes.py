@@ -93,9 +93,9 @@ def test_angelone_ws_tick_parsing_cache_and_inverted_bid_ask_guard():
     }, now_mono=now_m)
     assert feed.get_live_spot("NIFTY 50") == pytest.approx(25888.80)
 
-    # Core INDIA VIX tick (14.12)
+    # Core INDIA VIX tick (14.12) on verified OpenAPIScripMaster token 99926017
     feed.handle_parsed_tick({
-        "token": "99926004",
+        "token": "99926017",
         "last_traded_price": 1412,
     }, now_mono=now_m)
     assert feed.get_live_vix() == pytest.approx(14.12)
@@ -195,7 +195,7 @@ def test_data_engine_ws_fast_path_15m_ttl_and_option_micro_cache():
         today_d = now_d.date()
 
         ws.handle_parsed_tick({"token": "99926000", "last_traded_price": 2591050})
-        ws.handle_parsed_tick({"token": "99926004", "last_traded_price": 1395})
+        ws.handle_parsed_tick({"token": "99926017", "last_traded_price": 1395})
         de.angelone_ws = ws
 
         # Spot & VIX hit WS without touching REST
@@ -318,5 +318,28 @@ def test_start_websocket_feed_defers_auth_when_offline_at_boot():
         assert de.angelone_ws is not None
         de.stop_websocket_feed()
         assert mock_loop.call_count >= 1
+
+
+def test_angelone_vix_token_and_calendar_day_relogin():
+    """Verify verified INDIA VIX token 99926017 and automatic re-login across date rollover."""
+    from datetime import timedelta
+
+    fetcher = AngelOneFetcher("k", "c", "p", "t")
+    assert fetcher.INDEX_TOKENS["INDIA VIX"] == "99926017"
+
+    login_calls = []
+
+    def fake_login():
+        login_calls.append(1)
+        fetcher._obj = MagicMock()
+        fetcher._login_time = datetime.now()
+        return True
+
+    fetcher._login = fake_login
+    fetcher._obj = MagicMock()
+    # Even if < 6h elapsed across midnight, date rollover MUST re-login
+    fetcher._login_time = datetime.now() - timedelta(days=1)
+    assert fetcher._ensure_connected() is True
+    assert len(login_calls) == 1
 
 

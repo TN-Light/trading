@@ -126,6 +126,8 @@ def test_vix_and_vpr60_route_via_historical_and_trigger_ab1021_cooldown():
         EndpointCategory.HISTORICAL,
         EndpointCategory.QUOTES,
     ]  # 90d VIX history strictly uses HISTORICAL; live VIX uses QUOTES
+    fake_obj.ltpData.assert_called_with("NSE", "India VIX", "99926017")
+    assert fake_obj.getCandleData.call_args[0][0]["symboltoken"] == "99926017"
     assert 0.0 <= pct <= 1.0
     assert regime in ("LOW_VOL", "NORMAL_VOL", "HIGH_VOL")
 
@@ -297,14 +299,14 @@ def test_get_candle_data_waf_access_denied_exception_triggers_20s_cooldown():
 
     de = _make_engine_with_fake_angelone(fake_fetcher=fetcher)
 
-    res = fetcher.get_candle_data({"symboltoken": "99926004"})
+    res = fetcher.get_candle_data({"symboltoken": "99926017"})
     assert res is None
     assert limiter.is_in_cooldown(EndpointCategory.HISTORICAL) is True
     assert limiter.get_remaining_cooldown(EndpointCategory.HISTORICAL) > 15.0
 
     # Engine candle helper must immediately short-circuit while HISTORICAL cooldown is active
     fake_obj.getCandleData.reset_mock()
-    assert de._fetch_angelone_candle_data({"symboltoken": "99926004"}) is None
+    assert de._fetch_angelone_candle_data({"symboltoken": "99926017"}) is None
     assert fake_obj.getCandleData.call_count == 0
 
 
