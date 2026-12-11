@@ -1253,6 +1253,15 @@ class AngelOneOptionChain:
                         return None
                     seg = self._exchange_for(underlying)
 
+                    # 0. Fast-path: live WebSocket micro-cache (sub-millisecond, zero REST quota)
+                    try:
+                        from prometheus.data.price_micro_cache import get_shared_micro_cache
+                        mc_entry = get_shared_micro_cache().get(token, max_age=1.5)
+                        if mc_entry is not None and mc_entry.source == "websocket" and mc_entry.price > 0.0:
+                            return float(mc_entry.price)
+                    except Exception:
+                        pass
+
                     # 1. Primary path: Batch Market Data Engine
                     batch_engine = self._get_batch_engine()
                     if batch_engine is not None:

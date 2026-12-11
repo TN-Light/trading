@@ -588,16 +588,69 @@ class DataStore:
         return {}
 
     # -----------------------------------------------------------------------
-    # Data Pruning (prevent unbounded DB growth)
+    # Data Pruning & Cold Archival (preserve historical option chains)
     # -----------------------------------------------------------------------
-    def prune_old_data(self, options_days: int = 7, signals_days: int = 90,
-                       ohlcv_intraday_days: int = 30):
-        """Delete old data to keep SQLite size manageable.
+    def archive_options_chain_before(
+        self,
+        cutoff_ts: str,
+        archive_dir: Optional[str] = None,
+    ) -> int:
+        """Archive options_chain rows older than cutoff_ts into daily .csv.gz files.
+
+        Returns the number of rows archived (0 if none). Raises on write errors so
+        callers never delete unarchived rows.
+        """
+        target_dir = archive_dir or os.path.join(
+            os.path.dirname(os.path.abspath(self.db_path)), "options_archive"
+        )
+        with self._connection() as conn:
+            df = pd.read_sql_query(
+                """
+                SELECT timestamp, symbol, expiry, strike, option_type,
+                       ltp, bid, ask, volume, oi, oi_change, iv,
+                       delta, gamma, theta, vega
+                FROM options_chain
+                WHERE timestamp < ?
+                ORDER BY timestamp, symbol, expiry, strike, option_type
+                """,
+                conn,
+                params=[cutoff_ts],
+            )
+        if df.empty:
+            return 0
+
+        os.makedirs(target_dir, exist_ok=True)
+        df["_arch_date"] = df["timestamp"].astype(str).str.slice(0, 10)
+        dedup_cols = ["timestamp", "symbol", "expiry", "strike", "option_type"]
+
+        for arch_date, grp in df.groupby("_arch_date"):
+            safe_date = arch_date if arch_date else "unknown"
+            out_path = os.path.join(target_dir, f"options_chain_{safe_date}.csv.gz")
+            out_df = grp.drop(columns=["_arch_date"])
+            if os.path.exists(out_path):
+                try:
+                    existing = pd.read_csv(out_path, compression="gzip")
+                    out_df = pd.concat([existing, out_df], ignore_index=True)
+                    out_df = out_df.drop_duplicates(subset=dedup_cols, keep="last")
+                except Exception:
+                    pass
+            tmp_path = f"{out_path}.tmp"
+            out_df.to_csv(tmp_path, index=False, compression="gzip")
+            os.replace(tmp_path, out_path)
+
+        return int(len(df))
+
+    def prune_old_data(self, options_days: int = 30, signals_days: int = 90,
+                       ohlcv_intraday_days: int = 30,
+                       archive_dir: Optional[str] = None):
+        """Archive old option chains losslessly, then prune stale hot SQLite rows.
 
         Args:
-            options_days: Days of options_chain data to keep
+            options_days: Days of options_chain data to keep hot in SQLite (older rows
+                          are cold-archived to options_archive/*.csv.gz first)
             signals_days: Days of signal log data to keep
             ohlcv_intraday_days: Days of intraday OHLCV to keep (daily is kept forever)
+            archive_dir: Optional override directory for cold option-chain archives
         """
         from datetime import timedelta
         now = datetime.now()
@@ -605,12 +658,25 @@ class DataStore:
         signals_cutoff = str(now - timedelta(days=signals_days))
         ohlcv_cutoff = str(now - timedelta(days=ohlcv_intraday_days))
 
-        with self._connection() as conn:
-            # Options chain: heaviest table (~300K rows/day)
-            r1 = conn.execute(
-                "DELETE FROM options_chain WHERE timestamp < ?",
-                (options_cutoff,)
+        archived_count = 0
+        try:
+            archived_count = self.archive_options_chain_before(
+                options_cutoff, archive_dir=archive_dir
             )
+        except Exception as e:
+            from prometheus.utils.logger import logger
+            logger.warning(f"Option chain archival failed; preserving hot rows: {e}")
+            options_cutoff = None
+
+        with self._connection() as conn:
+            # Options chain: only prune rows verified archived (or disabled when archival failed)
+            if options_cutoff is not None:
+                r1 = conn.execute(
+                    "DELETE FROM options_chain WHERE timestamp < ?",
+                    (options_cutoff,)
+                )
+            else:
+                r1 = None
             # Old signals
             r2 = conn.execute(
                 "DELETE FROM signals WHERE timestamp < ?",
@@ -628,11 +694,13 @@ class DataStore:
                 (closed_cutoff,)
             )
 
-            total = (r1.rowcount or 0) + (r2.rowcount or 0) + (r3.rowcount or 0) + (r4.rowcount or 0)
-            if total > 0:
+            opt_deleted = (r1.rowcount or 0) if r1 is not None else 0
+            total = opt_deleted + (r2.rowcount or 0) + (r3.rowcount or 0) + (r4.rowcount or 0)
+            if total > 0 or archived_count > 0:
                 conn.execute("PRAGMA optimize")
                 from prometheus.utils.logger import logger
                 logger.info(
-                    f"DB pruned: {r1.rowcount} options, {r2.rowcount} signals, "
-                    f"{r3.rowcount} intraday OHLCV, {r4.rowcount} closed positions"
+                    f"DB pruned: {opt_deleted} options (archived={archived_count}), "
+                    f"{r2.rowcount} signals, {r3.rowcount} intraday OHLCV, "
+                    f"{r4.rowcount} closed positions"
                 )

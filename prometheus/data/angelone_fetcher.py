@@ -105,6 +105,7 @@ class AngelOneFetcher:
         self.totp_secret = totp_secret
         self._obj = None
         self._auth_token = None
+        self._feed_token = None
         self._login_time = None
         self._lock = threading.Lock()
         # Primary prioritized token bucket rate limiter (85% broker ceilings:
@@ -164,6 +165,10 @@ class AngelOneFetcher:
 
             if data.get("status"):
                 self._auth_token = data["data"]["jwtToken"]
+                self._feed_token = (
+                    data["data"].get("feedToken")
+                    or (self._obj.getfeedToken() if hasattr(self._obj, "getfeedToken") else None)
+                )
                 self._login_time = datetime.now()
                 logger.info(f"Angel One login successful: {data['data'].get('name', 'unknown')}")
                 return True
@@ -173,6 +178,21 @@ class AngelOneFetcher:
         except Exception as e:
             logger.error(f"Angel One login error: {e}")
             return False
+
+    def get_ws_credentials(self) -> Optional[tuple]:
+        """Return (api_key, client_code, auth_token, feed_token) if authenticated."""
+        if not self._ensure_connected():
+            return None
+        feed_tok = getattr(self, "_feed_token", None)
+        if not feed_tok and self._obj is not None and hasattr(self._obj, "getfeedToken"):
+            try:
+                feed_tok = self._obj.getfeedToken()
+                self._feed_token = feed_tok
+            except Exception:
+                feed_tok = None
+        if self.api_key and self.client_code and self._auth_token and feed_tok:
+            return (self.api_key, self.client_code, self._auth_token, feed_tok)
+        return None
 
     def _ensure_connected(self) -> bool:
         """Ensure we have a valid session (re-login if >6 hours old)."""
@@ -282,11 +302,16 @@ class AngelOneFetcher:
             for attempt in range(max_retries):
                 try:
                     # Gate through prioritized token bucket (HISTORICAL: 2.5 req/s)
-                    self.rate_limiter.acquire(
+                    acquired = self.rate_limiter.acquire(
                         endpoint=EndpointCategory.HISTORICAL,
                         priority=priority,
-                        timeout=15.0,
+                        timeout=16.5,
                     )
+                    if not acquired:
+                        logger.warning(
+                            f"Angel One: HISTORICAL rate-limiter timeout/cooldown active on {symbol}, aborting chunk"
+                        )
+                        break
                     result = self._obj.getCandleData(params)
 
                     if result and result.get("status") and result.get("data"):
@@ -305,7 +330,7 @@ class AngelOneFetcher:
                         err_msg = str(result.get("message", ""))
                         if self._is_rate_limit_error(err_msg=err_msg, err_code=err_code):
                             if attempt < max_retries - 1:
-                                wait = min(1.0 + (1.0 * attempt), 2.5)
+                                wait = min(1.5 + (1.0 * attempt), 3.0)
                                 self._apply_historical_rate_limit_cooldown(wait)
                                 logger.warning(
                                     f"Angel One rate limited (AB1021) on {symbol} "
@@ -329,7 +354,7 @@ class AngelOneFetcher:
                     err_msg = str(e)
                     if self._is_rate_limit_error(err_msg=err_msg):
                         if attempt < max_retries - 1:
-                            wait = min(1.0 + (1.0 * attempt), 2.5)
+                            wait = min(1.5 + (1.0 * attempt), 3.0)
                             self._apply_historical_rate_limit_cooldown(wait)
                             logger.warning(
                                 f"Angel One rate limited on {symbol} "

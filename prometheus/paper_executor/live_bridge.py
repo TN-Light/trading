@@ -246,6 +246,7 @@ class CaptureConfig:
     slippage_bps: int = 15
     block_correlated_duplicate_entries: bool = True
     min_option_buying_score: float = 0.0
+    capture_tier_c: bool = True
 
     @classmethod
     def from_settings(cls, settings: Optional[dict] = None) -> "CaptureConfig":
@@ -265,6 +266,7 @@ class CaptureConfig:
             slippage_bps=int(pcfg.get("slippage_bps", 15)),
             block_correlated_duplicate_entries=bool(pcfg.get("block_correlated_duplicate_entries", True)),
             min_option_buying_score=float(pcfg.get("min_option_buying_score", 6.5)),
+            capture_tier_c=bool(pcfg.get("capture_tier_c", True)),
         )
 
 
@@ -465,6 +467,14 @@ class LivePaperCapture:
         sig_direction = self._get_signal_trade_type(refined_signal, notif)
         sig_tier = refined_signal.get("tier") or getattr(notif, "tier", "C")
         is_spread = "/" in (notif.instrument or "") or "SPREAD" in getattr(notif, "strategy", "").upper()
+
+        # Tier C/D Paper Tracking Gate (configurable via settings.paper_capture.capture_tier_c)
+        if not getattr(self.config, "capture_tier_c", True) and str(sig_tier).upper() in ("C", "D"):
+            logger.info(
+                f"[PaperCapture] Skipping Tier {sig_tier} {sig_symbol} {sig_direction}: "
+                f"capture_tier_c=false"
+            )
+            return None
 
         # Empirical Score Gate for Directional Option Buying (N=6 Clean-Room: 0% WR -Rs 5,815.56)
         min_ob_score = float(getattr(self.config, "min_option_buying_score", 0.0) or 0.0)

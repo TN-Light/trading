@@ -631,3 +631,4 @@ paper_capture:
   slippage_bps: 15                      # 0.15% (matches backtest engine default)
   block_correlated_duplicate_entries: true  # prevents simultaneous same-direction NIFTY/SENSEX/BN double stop-outs
   min_option_buying_score: 6.5           # empirical gate: Score < 6.5 had 0% WR (-Rs 5,815.56 clean / 26.1% WR -Rs 7,346.95 full)
+  capture_tier_c: false                  # empirical gate: Tier C had 35% WR / -Rs 11,769.78 across 40 trades; track S/A/B only

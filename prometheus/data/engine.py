@@ -445,12 +445,51 @@ class DataEngine:
 
         from prometheus.data.store import DataStore
         self.store = DataStore()
+        self.angelone_ws = None
         self._mem_cache: Dict[str, tuple] = {}
         self._mem_cache_ttl_seconds: float = 45.0
         self._mem_cache_lock = threading.RLock()
         self._inflight_locks: Dict[str, threading.Lock] = {}
 
         logger.info("Data Engine initialized")
+
+    def start_websocket_feed(self) -> bool:
+        """Start Angel One SmartWebSocketV2 live stream if Angel One is configured.
+
+        Supports deferred authentication so offline/DNS outages at boot never
+        permanently prevent WebSocket streaming once connectivity restores.
+        """
+        ao = getattr(self, "angelone", None)
+        creds_fn = getattr(ao, "get_ws_credentials", None) if ao is not None else None
+        if not callable(creds_fn):
+            return False
+        # Skip unit-test mocks unless real string credentials exist
+        api_key = getattr(ao, "api_key", None)
+        client_code = getattr(ao, "client_code", None)
+        if not isinstance(api_key, str) or not api_key.strip() or not isinstance(client_code, str) or not client_code.strip():
+            return False
+        if hasattr(ao, "is_available") and callable(ao.is_available) and not ao.is_available():
+            return False
+
+        if getattr(self, "angelone_ws", None) is None:
+            from prometheus.data.angelone_ws import AngelOneWebSocketFeed
+            self.angelone_ws = AngelOneWebSocketFeed(credential_provider=creds_fn)
+        return self.angelone_ws.start(allow_deferred_auth=True)
+
+    def stop_websocket_feed(self) -> None:
+        """Stop Angel One SmartWebSocketV2 live stream cleanly if running."""
+        ws = getattr(self, "angelone_ws", None)
+        if ws is not None:
+            try:
+                ws.stop()
+            except Exception:
+                pass
+
+    def subscribe_option_tokens(self, requests: List[Dict[str, str]]) -> None:
+        """Subscribe open option tokens onto the live WebSocket feed if active."""
+        ws = getattr(self, "angelone_ws", None)
+        if ws is not None and requests:
+            ws.subscribe_option_tokens(requests)
 
     def _get_cache_lock(self) -> threading.RLock:
         """Return cache RLock, lazily initializing if subclassed via __new__."""
@@ -479,8 +518,12 @@ class DataEngine:
     ) -> float:
         """Return memory cache TTL without truncating live intraday scans mid-cycle."""
         mem_ttl = getattr(self, "_mem_cache_ttl_seconds", 45.0)
-        if is_live_trading_hours and is_intraday_bar and interval in ("60minute", "hour"):
-            return max(mem_ttl, 300.0)
+        if is_live_trading_hours and is_intraday_bar:
+            iv = str(interval).lower()
+            if iv in ("60minute", "hour", "1h"):
+                return max(mem_ttl, 300.0)
+            if iv in ("15minute", "15m"):
+                return max(mem_ttl, 120.0)
         return mem_ttl
 
     @staticmethod
@@ -880,6 +923,26 @@ class DataEngine:
                             self._mem_cache[mem_key] = (cached.copy(), time.time())
                     return cached
 
+        ws_feed = getattr(self, "angelone_ws", None)
+        if (
+            ws_feed is not None
+            and is_live_trading_hours
+            and is_intraday_bar
+            and not bypass_mem_cache
+        ):
+            ws_df = ws_feed.bar_builder.get_merged_bars_if_healthy(
+                symbol, interval, today_d=today_d
+            )
+            if ws_df is not None and not ws_df.empty and len(ws_df) >= 2:
+                self.store.save_ohlcv(ws_df, symbol, interval)
+                if hasattr(self, "_mem_cache"):
+                    with self._get_cache_lock():
+                        self._mem_cache[mem_key] = (ws_df.copy(), time.time())
+                logger.info(
+                    f"WS LIVE BARS: {symbol} ({interval}) -> {len(ws_df)} candles (0 REST HISTORICAL calls)"
+                )
+                return ws_df
+
         source_order = self._get_source_order(symbol, interval, days)
         for source in source_order:
             df = self._fetch_with_retry(source, symbol, start_date, end_date, interval, days)
@@ -919,6 +982,8 @@ class DataEngine:
 
             if source != "csv":
                 self.store.save_ohlcv(df, symbol, interval)
+            if ws_feed is not None and is_live_trading_hours and is_intraday_bar:
+                ws_feed.bar_builder.seed(symbol, interval, df)
             if hasattr(self, "_mem_cache"):
                 with self._get_cache_lock():
                     self._mem_cache[mem_key] = (df.copy(), time.time())
@@ -1102,29 +1167,54 @@ class DataEngine:
         return 15.0
 
     def _fetch_vix_live(self) -> Optional[float]:
-        """Try to fetch live India VIX. Priority: Angel One > Kite > yfinance."""
-        # 1. Angel One (live, real-time if authenticated)
+        """Try to fetch live India VIX. Priority: WebSocket > Angel One > Kite > yfinance."""
+        ws_feed = getattr(self, "angelone_ws", None)
+        if ws_feed is not None:
+            try:
+                ws_vix = ws_feed.get_live_vix()
+                if ws_vix is not None and 5 < ws_vix < 100:
+                    logger.debug(f"get_vix: Angel One WS LIVE -> {ws_vix:.2f}")
+                    return ws_vix
+            except Exception:
+                pass
+
+        # 1. Angel One (live LTP via QUOTES bucket so HISTORICAL candle quota is never poisoned)
         if self.angelone:
             try:
-                from datetime import datetime, timedelta
-                now = datetime.now()
-                params = {
-                    "exchange": "NSE",
-                    "symboltoken": "99926004",  # INDIA VIX
-                    "interval": "ONE_DAY",
-                    "fromdate": (now - timedelta(days=5)).strftime("%Y-%m-%d 09:15"),
-                    "todate": now.strftime("%Y-%m-%d 15:40"),
-                }
-                result = self._fetch_angelone_candle_data(params)
-                if result and result.get("status") and result.get("data"):
-                        candles = result["data"]
-                        if candles:
-                            vix = float(candles[-1][4])  # close of latest candle
-                            if 5 < vix < 100:
-                                logger.info(f"get_vix: Angel One LIVE -> {vix:.2f}")
-                                return vix
+                from prometheus.data.rate_limiter import EndpointCategory, PriorityTier
+                connected = (
+                    not hasattr(self.angelone, "_ensure_connected")
+                    or self.angelone._ensure_connected()
+                )
+                obj = getattr(self.angelone, "_obj", None)
+                if connected and obj is not None:
+                    rl = getattr(self.angelone, "rate_limiter", None) or getattr(self.angelone, "_rate_limiter", None)
+                    acquired = True
+                    if rl is not None and hasattr(rl, "acquire"):
+                        acquired = rl.acquire(
+                            endpoint=EndpointCategory.QUOTES,
+                            priority=PriorityTier.P3_HEALTH_EVALUATION,
+                            timeout=5.0,
+                        )
+                    if acquired:
+                        result = obj.ltpData("NSE", "INDIA VIX", "99926004")
+                        if isinstance(result, dict):
+                            if result.get("status") and result.get("data"):
+                                ltp = float(result["data"].get("ltp", 0.0) or 0.0)
+                                if 5 < ltp < 100:
+                                    logger.info(f"get_vix: Angel One ltpData LIVE -> {ltp:.2f}")
+                                    return ltp
+                            elif not result.get("status") and rl is not None:
+                                err_code = str(result.get("errorcode", ""))
+                                err_msg = str(result.get("message", ""))
+                                is_rl = (
+                                    hasattr(self.angelone, "_is_rate_limit_error")
+                                    and self.angelone._is_rate_limit_error(err_msg=err_msg, err_code=err_code)
+                                ) or err_code.upper() in ("AB1021", "AB1020")
+                                if is_rl and hasattr(rl, "set_cooldown"):
+                                    rl.set_cooldown(10.0, endpoint=EndpointCategory.QUOTES)
             except Exception as e:
-                logger.debug(f"get_vix: Angel One failed: {e}")
+                logger.debug(f"get_vix: Angel One ltpData failed: {e}")
 
         # 2. Kite Connect (live, real-time if authenticated)
         if self.kite.is_connected():
@@ -1290,6 +1380,15 @@ class DataEngine:
 
     def get_spot_price(self, symbol: str) -> Optional[float]:
         """Get current spot price from best available source."""
+        ws_feed = getattr(self, "angelone_ws", None)
+        if ws_feed is not None:
+            try:
+                ws_px = ws_feed.get_live_spot(symbol, max_age=5.0)
+                if ws_px is not None and ws_px > 0:
+                    return ws_px
+            except Exception:
+                pass
+
         # Try Kite first
         if self.kite.is_connected():
             prices = self.kite.get_ltp([symbol])

@@ -73,7 +73,7 @@ def test_data_engine_shares_single_angelone_fetcher_and_rate_limiter():
 
 
 def test_vix_and_vpr60_route_via_historical_and_trigger_ab1021_cooldown():
-    """VIX and VPR60 fetches must acquire EndpointCategory.HISTORICAL and honor AB1021 cooldown."""
+    """Live VIX spot must route via QUOTES (no HISTORICAL poisoning), while 90d VPR60 uses HISTORICAL."""
     limiter = PrioritizedTokenBucketLimiter()
     acquire_calls = []
     orig_acquire = limiter.acquire
@@ -94,21 +94,25 @@ def test_vix_and_vpr60_route_via_historical_and_trigger_ab1021_cooldown():
 
     de = _make_engine_with_fake_angelone(fake_fetcher=fake_fetcher)
 
-    # 1. AB1021 response on VIX must route through HISTORICAL and set 20s cooldown
-    fake_obj.getCandleData.return_value = {
+    # 1. AB1021 on VIX ltpData must route via QUOTES and set cooldown ONLY on QUOTES (HISTORICAL unaffected)
+    fake_obj.ltpData.return_value = {
         "status": False,
         "errorcode": "AB1021",
         "message": "TooManyRequests",
     }
     de._fetch_vix_live()
 
-    assert acquire_calls == [EndpointCategory.HISTORICAL]
-    assert limiter.is_in_cooldown(EndpointCategory.HISTORICAL) is True
-    assert limiter.get_remaining_cooldown(EndpointCategory.HISTORICAL) > 10.0
+    assert acquire_calls == [EndpointCategory.QUOTES]
+    assert limiter.is_in_cooldown(EndpointCategory.QUOTES) is True
+    assert limiter.is_in_cooldown(EndpointCategory.HISTORICAL) is False
 
-    # 2. Reset cooldown and verify VPR60 also routes through HISTORICAL
-    limiter.reset_cooldown(EndpointCategory.HISTORICAL)
+    # 2. Reset QUOTES cooldown and verify live ltpData + VPR60 90d history separation
+    limiter.reset_cooldown(EndpointCategory.QUOTES)
     acquire_calls.clear()
+    fake_obj.ltpData.return_value = {
+        "status": True,
+        "data": {"ltp": 14.5},
+    }
     fake_obj.getCandleData.return_value = {
         "status": True,
         "data": [
@@ -120,8 +124,8 @@ def test_vix_and_vpr60_route_via_historical_and_trigger_ab1021_cooldown():
 
     assert acquire_calls == [
         EndpointCategory.HISTORICAL,
-        EndpointCategory.HISTORICAL,
-    ]  # 90d VIX history + live VIX check both strictly use HISTORICAL bucket
+        EndpointCategory.QUOTES,
+    ]  # 90d VIX history strictly uses HISTORICAL; live VIX uses QUOTES
     assert 0.0 <= pct <= 1.0
     assert regime in ("LOW_VOL", "NORMAL_VOL", "HIGH_VOL")
 

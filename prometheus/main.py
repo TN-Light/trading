@@ -619,15 +619,13 @@ class Prometheus:
         if synced and hasattr(self, "_persist_equity_state"):
             self._persist_equity_state()
 
-    def _paper_capture_feed_bars(self, symbols, bar_interval: str):
+    def _paper_capture_feed_bars(self, symbols, bar_interval: str, prefetched_dfs: Optional[Dict] = None):
         """Fetch the latest closed bar for each symbol and forward it to the
         PaperCapture adapter's on_bar hook (no-op unless PaperCapture enabled).
 
-        Called by ``run_combined_mode`` / ``run_intraday_mode`` once per
-        intraday scan sweep so the PaperTradeEngine sees the same bar the
-        signal generator saw. Keep this cheap: it issues one short
-        ``fetch_historical`` per symbol (5 days of intraday bars) and
-        forwards only the most recent closed bar.
+        Reuses already-fetched ``prefetched_dfs`` from the current scan sweep
+        when present so each 15-minute cycle avoids duplicate HISTORICAL REST
+        calls per symbol.
         """
         if self._paper_capture is None:
             return
@@ -635,14 +633,20 @@ class Prometheus:
             return
         try:
             for sym in symbols:
-                try:
-                    df = self.data.fetch_historical(
-                        sym, days=5, interval=bar_interval,
-                        force_refresh=True,
-                    )
-                except Exception as e:
-                    logger.debug(f"[PaperCapture] feed bars skipped for {sym}: {e}")
-                    continue
+                df = None
+                if prefetched_dfs and sym in prefetched_dfs:
+                    cand_df = prefetched_dfs.get(sym)
+                    if cand_df is not None and not cand_df.empty and len(cand_df) >= 2:
+                        df = cand_df
+                if df is None:
+                    try:
+                        df = self.data.fetch_historical(
+                            sym, days=5, interval=bar_interval,
+                            force_refresh=True,
+                        )
+                    except Exception as e:
+                        logger.debug(f"[PaperCapture] feed bars skipped for {sym}: {e}")
+                        continue
                 if df is None or df.empty or len(df) < 2:
                     continue
                 try:
@@ -5321,20 +5325,52 @@ class Prometheus:
     # MODE: INTRADAY TRADING
     # ─────────────────────────────────────────────────────────────────────
 
-    def _get_active_positions_count(self) -> int:
-        """Return total active open positions count across live and paper trading."""
+    @staticmethod
+    def _is_tier_c_shadow_position(pos_obj: Any) -> bool:
+        """Return True if a PaperCapture position is strictly Tier C/D shadow tracking."""
+        if isinstance(pos_obj, dict):
+            tier_u = str(pos_obj.get("tier", "") or "").upper()
+        else:
+            tier_u = str(getattr(pos_obj, "tier", "") or "").upper()
+        return tier_u in ("C", "D")
+
+    def _subscribe_position_ws_token(self, tradingsymbol: str, underlying: str = "") -> None:
+        """Subscribe an open option contract's token onto SmartWebSocketV2 if active."""
+        try:
+            ao_opts = getattr(self.data, "angelone_options", None)
+            if not ao_opts or not tradingsymbol or not hasattr(self.data, "subscribe_option_tokens"):
+                return
+            token_cache = getattr(ao_opts, "_token_cache", {}) or {}
+            for u_key, contracts in token_cache.items():
+                for c in contracts:
+                    if c.get("tradingsymbol") == tradingsymbol and c.get("symboltoken"):
+                        seg = ao_opts._exchange_for(u_key) if hasattr(ao_opts, "_exchange_for") else "NFO"
+                        self.data.subscribe_option_tokens([{
+                            "exchange": seg,
+                            "tradingsymbol": tradingsymbol,
+                            "symboltoken": str(c["symboltoken"]),
+                        }])
+                        return
+        except Exception:
+            pass
+
+    def _get_active_positions_count(self, include_tier_c: bool = True) -> int:
+        """Return active open positions count across live and paper trading."""
         count = 0
         if getattr(self, "position_monitor", None):
             count += self.position_monitor.active_count
         if getattr(self, "_paper_capture", None) and hasattr(self._paper_capture, "open_positions_view"):
             try:
-                count += len(self._paper_capture.open_positions_view())
+                for p_pos in self._paper_capture.open_positions_view():
+                    if not include_tier_c and self._is_tier_c_shadow_position(p_pos):
+                        continue
+                    count += 1
             except Exception:
                 pass
         return count
 
-    def _get_active_positions_symbols(self) -> set:
-        """Return set of symbols with active open positions across live and paper."""
+    def _get_active_positions_symbols(self, include_tier_c: bool = True) -> set:
+        """Return symbols with active open positions (optionally excluding Tier C shadows)."""
         syms = set()
         if getattr(self, "position_monitor", None):
             for s in self.position_monitor.get_positions().values():
@@ -5343,8 +5379,11 @@ class Prometheus:
         if getattr(self, "_paper_capture", None) and hasattr(self._paper_capture, "open_positions_view"):
             try:
                 for p_pos in self._paper_capture.open_positions_view():
-                    if hasattr(p_pos, "symbol") and p_pos.symbol:
-                        syms.add(p_pos.symbol)
+                    if not include_tier_c and self._is_tier_c_shadow_position(p_pos):
+                        continue
+                    sym = p_pos.get("symbol") if isinstance(p_pos, dict) else getattr(p_pos, "symbol", None)
+                    if sym:
+                        syms.add(sym)
             except Exception:
                 pass
         return syms
@@ -5380,6 +5419,8 @@ class Prometheus:
             on_heartbeat=self._handle_position_heartbeat,
         )
         self.position_monitor.start()
+        if hasattr(self.data, "start_websocket_feed"):
+            self.data.start_websocket_feed()
         if isinstance(self.broker, PaperTrader) or getattr(self, "paper_capture", None) or getattr(self, "_paper_capture", None):
             self._start_paper_price_refresher()
         self._restore_equity_state()
@@ -5404,6 +5445,7 @@ class Prometheus:
         self._session_trend_day_detected = False
         _last_scan_time = None
         _last_feed_bars_time = None
+        _bar_interval_cached = self._select_intraday_interval()
         _did_send_daily_summary = self._get_daily_state("dry_did_send_daily_summary", False)
         _guardrail_breached = self._get_daily_state("dry_guardrail_breached", False)
         _guardrail_reason = self._get_daily_state("dry_guardrail_reason", "")
@@ -5603,13 +5645,14 @@ class Prometheus:
                     except Exception:
                         pass
 
-                bar_interval = self._select_intraday_interval()
+                bar_interval = _bar_interval_cached
 
                 # Always evaluate exits on open paper positions regardless of cutoff or max trades
                 n_pos = self._get_active_positions_count()
                 if n_pos > 0:
                     now_ts = time.time()
-                    if (_last_feed_bars_time is None) or (now_ts - _last_feed_bars_time >= 60.0):
+                    # Poll closed-bar exits every 180s (3 min) rather than 60s to avoid HISTORICAL API bursts
+                    if (_last_feed_bars_time is None) or (now_ts - _last_feed_bars_time >= 180.0):
                         _last_feed_bars_time = now_ts
                         try:
                             active_syms = list(self._get_active_positions_symbols()) or intraday_instruments
@@ -5656,17 +5699,12 @@ class Prometheus:
                     continue
 
                 logger.info(f"{mode_label}: Scanning ({bar_interval}, next in {scan_interval}s)...")
-
-                # ── Forward closed bars to PaperCapture (no-op if disabled) ──
-                # So the PaperTradeEngine sees the same bar the signal
-                # generator consumed, enabling mark-to-market and exit
-                # evaluation per bar across every open paper position.
-                # This was the 2026-07-21 ghost-trade root cause: LivePaperCapture
-                # opened positions but never received exit-evaluation bars in
-                # run_intraday_mode, so its positions stayed open forever and never
-                # hit SL/target/square-off — generating phantom P&L when finally
-                # force-closed on a stray late quote.
-                self._paper_capture_feed_bars(intraday_instruments, bar_interval)
+                if hasattr(self.data, "start_websocket_feed"):
+                    ws_cur = getattr(self.data, "angelone_ws", None)
+                    if ws_cur is None or not getattr(ws_cur, "_running", False):
+                        self.data.start_websocket_feed()
+                _bar_interval_cached = self._select_intraday_interval()
+                bar_interval = _bar_interval_cached
 
                 # ── DAILY ALPHA GOAL LOCK & CHOP BRAKE ──
                 daily_alpha_target = float(get("risk.daily_alpha_goal_lock", 1500.0) or 1500.0)
@@ -5695,10 +5733,13 @@ class Prometheus:
                         continue
 
                 allow_mult = bool(get("intraday.allow_multiple_trades_per_symbol", True))
-                active_pos_symbols = self._get_active_positions_symbols()
+                # Only skip scanning when an OPERATIONAL (Tier S/A/B or broker) position is open;
+                # Tier C experimental shadows must never block live-tier signal discovery!
+                active_pos_symbols = self._get_active_positions_symbols(include_tier_c=False)
                 is_lunch_dead_zone = (lunch_start_time <= current_time < lunch_end_time)
 
                 # 1. Collect all candidates across all instruments
+                self._latest_intra_dfs = {}
                 candidates = []
                 for symbol in intraday_instruments:
                     if symbol in active_pos_symbols:
@@ -5844,6 +5885,23 @@ class Prometheus:
                     valid_candidates.append(cand)
                 candidates = valid_candidates
 
+                # Forward closed scan bars to PaperCapture AFTER collection only when open paper
+                # positions exist (0 open positions -> skip re-fetching failed scan symbols).
+                pc_active = getattr(self, "_paper_capture", None)
+                has_pc_open = bool(
+                    pc_active is not None
+                    and getattr(pc_active, "enabled", False)
+                    and hasattr(pc_active, "open_positions_view")
+                    and pc_active.open_positions_view()
+                )
+                if has_pc_open:
+                    self._paper_capture_feed_bars(
+                        intraday_instruments,
+                        bar_interval,
+                        prefetched_dfs=getattr(self, "_latest_intra_dfs", None),
+                    )
+                    _last_feed_bars_time = time.time()
+
                 # Sort by live execution eligibility first, then score descending
                 candidates.sort(
                     key=lambda s: (
@@ -5935,6 +5993,7 @@ class Prometheus:
                                     )
                                     ts.max_bars = intraday_ts_cfg
                                     self.position_monitor.add_position(ts)
+                                    self._subscribe_position_ws_token(ts.tradingsymbol, ts.symbol)
                                     self._handle_state_persist(ts)
                     else:
                         # Rank #2+ OR Tier C/D Rank #1: Route to Paper Trading Engine for observation
@@ -5942,6 +6001,11 @@ class Prometheus:
                         if getattr(self, "paper_capture", None):
                             try:
                                 shadow_trade_id = self.paper_capture.on_signal(refined)
+                                if shadow_trade_id:
+                                    self._subscribe_position_ws_token(
+                                        refined.get("tradingsymbol", "") or refined.get("instrument", ""),
+                                        symbol,
+                                    )
                             except Exception as e:
                                 logger.debug(f"Shadow paper capture error for {symbol}: {e}")
                         tier_label = refined.get("tier", "C")
@@ -6144,6 +6208,8 @@ class Prometheus:
             on_heartbeat=self._handle_position_heartbeat,
         )
         self.position_monitor.start()
+        if hasattr(self.data, "start_websocket_feed"):
+            self.data.start_websocket_feed()
         self._restore_equity_state()
         self._restore_persisted_positions()
 
@@ -6413,10 +6479,7 @@ class Prometheus:
                         if _last_intra_scan is None or (now - _last_intra_scan).total_seconds() >= intra_scan_interval:
                             logger.info(f"{mode_label}: Intraday scan ({bar_interval}, next in {intra_scan_interval}s)...")
 
-                            # ── Forward closed bars to PaperCapture (no-op if disabled) ──
-                            # So the PaperTradeEngine sees the same bar the signal
-                            # generator consumed, enabling mark-to-market and exit
-                            # evaluation per bar across every open paper position.
+                            # Forward closed bars to PaperCapture before scanning
                             self._paper_capture_feed_bars(intraday_instruments, bar_interval)
 
                             allow_mult = bool(get("intraday.allow_multiple_trades_per_symbol", True))
@@ -11425,6 +11488,8 @@ class Prometheus:
     def stop(self):
         """Stop the system gracefully."""
         self.running = False
+        if hasattr(self, "data") and hasattr(self.data, "stop_websocket_feed"):
+            self.data.stop_websocket_feed()
         self.telegram.stop_listening()
         logger.info("PROMETHEUS shutting down...")
 
