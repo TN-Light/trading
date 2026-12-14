@@ -302,6 +302,7 @@ class AngelOneWebSocketFeed:
         self._connected = False
         self._ws = None
         self._thread: Optional[threading.Thread] = None
+        self._stop_event: Optional[threading.Event] = None
         self._extra_subscriptions: Dict[str, Tuple[int, str]] = {}  # token -> (exch_type, tradingsymbol)
         self._token_to_symbol: Dict[str, str] = {
             tok: meta[1] for tok, meta in CORE_INDEX_SUBSCRIPTIONS.items()
@@ -328,9 +329,14 @@ class AngelOneWebSocketFeed:
             if not allow_deferred_auth and (not creds or not all(creds)):
                 logger.debug("AngelOneWebSocketFeed: credentials unavailable; skipping start")
                 return False
+            if self._stop_event is not None:
+                self._stop_event.set()
+            stop_event = threading.Event()
+            self._stop_event = stop_event
             self._running = True
             self._thread = threading.Thread(
                 target=self._run_loop,
+                args=(stop_event,),
                 name="angelone-ws-feed",
                 daemon=True,
             )
@@ -342,15 +348,18 @@ class AngelOneWebSocketFeed:
         with self._lock:
             self._running = False
             self._connected = False
+            if self._stop_event is not None:
+                self._stop_event.set()
             ws = self._ws
             self._ws = None
+            th = self._thread
         if ws is not None:
             try:
                 ws.close_connection()
             except Exception:
                 pass
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=timeout)
+        if th and th.is_alive():
+            th.join(timeout=timeout)
 
     def subscribe_option_tokens(self, requests: List[Dict[str, str]]) -> None:
         """Dynamically subscribe open option tokens (NFO/BFO) under quota limit."""
@@ -388,13 +397,19 @@ class AngelOneWebSocketFeed:
             grouped.setdefault(ws_type, []).append(tok)
         return [{"exchangeType": et, "tokens": toks} for et, toks in grouped.items()]
 
-    def _run_loop(self) -> None:
+    def _run_loop(self, stop_event: Optional[threading.Event] = None) -> None:
+        stop_evt = stop_event or threading.Event()
         backoff = 3.0
-        while self._running:
+        auth_wait = 5.0
+        while self._running and not stop_evt.is_set():
             creds = self._credential_provider()
             if not creds or not all(creds):
-                time.sleep(5.0)
+                stop_evt.wait(auth_wait)
+                auth_wait = min(auth_wait * 2.0, 60.0)
                 continue
+            auth_wait = 5.0
+            if stop_evt.is_set() or not self._running:
+                break
             api_key, client_code, auth_token, feed_token = creds
             try:
                 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
@@ -465,9 +480,9 @@ class AngelOneWebSocketFeed:
                 self.bar_builder.mark_disconnected()
                 logger.debug(f"SmartWebSocketV2 loop error: {e}")
 
-            if self._running:
+            if self._running and not stop_evt.is_set():
                 self.stats["reconnects"] += 1
-                time.sleep(backoff)
+                stop_evt.wait(backoff)
                 backoff = min(backoff * 2.0, 30.0)
 
     def handle_parsed_tick(self, msg: Dict[str, Any], now_mono: Optional[float] = None) -> None:

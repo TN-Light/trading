@@ -343,3 +343,31 @@ def test_angelone_vix_token_and_calendar_day_relogin():
     assert len(login_calls) == 1
 
 
+def test_angelone_ws_stop_start_never_resurrects_blocked_thread():
+    """Calling stop() then start() while old thread is blocked in creds must retire old thread permanently."""
+    import threading
+
+    gate = threading.Event()
+    calls = []
+
+    def slow_creds():
+        calls.append(1)
+        gate.wait(timeout=1.0)
+        return None
+
+    ws = AngelOneWebSocketFeed(credential_provider=slow_creds)
+    assert ws.start(allow_deferred_auth=True) is True
+    old_event = ws._stop_event
+    time.sleep(0.05)
+
+    ws.stop(timeout=0.05)
+    assert old_event.is_set()
+    assert ws.start(allow_deferred_auth=True) is True
+    new_event = ws._stop_event
+    assert new_event is not old_event
+    assert old_event.is_set() and not new_event.is_set()
+
+    gate.set()
+    ws.stop(timeout=0.5)
+
+

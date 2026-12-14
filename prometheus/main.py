@@ -5567,6 +5567,7 @@ class Prometheus:
                         self._refresh_session_feeds()
 
                 if not is_trading_day(cur_date):
+                    self.telegram.reconnect()
                     self.dashboard.show_status_line(f"{mode_label}: Holiday. Waiting...")
                     time.sleep(60)
                     continue
@@ -5602,6 +5603,7 @@ class Prometheus:
 
                 # Pre-market idle (daily state already reset above)
                 if current_time < dtime(9, 15):
+                    self.telegram.reconnect()
                     self.dashboard.show_status_line(
                         f"{mode_label}: Pre-market. Scan starts at {_scan_start_str}."
                     )
@@ -5611,6 +5613,7 @@ class Prometheus:
                 # Skip opening noise (9:15 to 9:15+skip_minutes)
                 market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
                 if (now - market_open).total_seconds() < skip_minutes * 60:
+                    self.telegram.reconnect()
                     self.dashboard.show_status_line(
                         f"{mode_label}: Skipping opening noise. Scan at {_scan_start_str}."
                     )
