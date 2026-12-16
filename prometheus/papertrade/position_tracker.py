@@ -31,6 +31,7 @@ inside the same bar's range — conservative}});
 from __future__ import annotations
 
 from datetime import datetime, time
+import threading
 from typing import Dict, List, Optional, Tuple, Callable, Any
 
 from prometheus.papertrade.types import (
@@ -179,6 +180,7 @@ class PositionTracker:
 
         self.open_positions: Dict[str, Position] = {}
         self.closed_trades: List[PaperTrade] = []
+        self._pos_lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Position lifecycle
@@ -188,41 +190,42 @@ class PositionTracker:
         already filled (entry fill handled by the engine before calling
         this — engine responsibility, not the tracker's).
         """
-        if position.trade_id in self.open_positions:
-            logger.warning(
-                f"PositionTracker: trade_id {position.trade_id} already open; "
-                f"rejecting duplicate"
-            )
-            return
-        if getattr(position, "is_short_gamma_squeeze", 0) == 0:
-            gex_val = getattr(position, "net_gex", None)
-            if gex_val is not None and gex_val < 0:
-                position.is_short_gamma_squeeze = 1
-        if not getattr(position, "gex_regime", "") or position.gex_regime == "NEUTRAL":
-            gex_val = getattr(position, "net_gex", None)
-            if gex_val is not None:
-                position.gex_regime = "LONG_GAMMA" if gex_val > 0 else ("SHORT_GAMMA" if gex_val < 0 else "NEUTRAL")
-            else:
-                position.gex_regime = "NEUTRAL" 
-        self.open_positions[position.trade_id] = position
-        # Bug C.2 (2026-07-25 audit): persist immediately so a crash/restart
-        # between this insert and the eventual close still leaves a recoverable
-        # row on disk. ``recorder`` may be None (legacy/test path) — only call
-        # when set.
-        if self.recorder is not None:
-            try:
-                self.recorder.record_open_position(position.to_dict())
-            except Exception as e:
+        with self._pos_lock:
+            if position.trade_id in self.open_positions:
                 logger.warning(
-                    f"PositionTracker: record_open_position failed for "
-                    f"{position.trade_id}: {e}"
+                    f"PositionTracker: trade_id {position.trade_id} already open; "
+                    f"rejecting duplicate"
                 )
-        logger.info(
-            f"[PAPER-OPEN] {position.trade_id} {position.direction.value} "
-            f"{position.quantity} {position.instrument} @ Rs {position.entry_price:.2f} "
-            f"SL={position.stop_loss:.2f} TGT={position.target:.2f} "
-            f"strategy={position.strategy} score={position.signal_score:.2f}"
-        )
+                return
+            if getattr(position, "is_short_gamma_squeeze", 0) == 0:
+                gex_val = getattr(position, "net_gex", None)
+                if gex_val is not None and gex_val < 0:
+                    position.is_short_gamma_squeeze = 1
+            if not getattr(position, "gex_regime", "") or position.gex_regime == "NEUTRAL":
+                gex_val = getattr(position, "net_gex", None)
+                if gex_val is not None:
+                    position.gex_regime = "LONG_GAMMA" if gex_val > 0 else ("SHORT_GAMMA" if gex_val < 0 else "NEUTRAL")
+                else:
+                    position.gex_regime = "NEUTRAL" 
+            self.open_positions[position.trade_id] = position
+            # Bug C.2 (2026-07-25 audit): persist immediately so a crash/restart
+            # between this insert and the eventual close still leaves a recoverable
+            # row on disk. ``recorder`` may be None (legacy/test path) — only call
+            # when set.
+            if self.recorder is not None:
+                try:
+                    self.recorder.record_open_position(position.to_dict())
+                except Exception as e:
+                    logger.warning(
+                        f"PositionTracker: record_open_position failed for "
+                        f"{position.trade_id}: {e}"
+                    )
+            logger.info(
+                f"[PAPER-OPEN] {position.trade_id} {position.direction.value} "
+                f"{position.quantity} {position.instrument} @ Rs {position.entry_price:.2f} "
+                f"SL={position.stop_loss:.2f} TGT={position.target:.2f} "
+                f"strategy={position.strategy} score={position.signal_score:.2f}"
+            )
 
     def close_position(
         self,
@@ -236,6 +239,16 @@ class PositionTracker:
 
         Returns ``None`` if the trade_id is unknown or already closed.
         """
+        with self._pos_lock:
+            return self._close_position_unlocked(trade_id, timestamp, exit_price, exit_reason)
+
+    def _close_position_unlocked(
+        self,
+        trade_id: str,
+        timestamp: datetime,
+        exit_price: float,
+        exit_reason: ExitReason,
+    ) -> Optional[PaperTrade]:
         pos = self.open_positions.pop(trade_id, None)
         if pos is None:
             logger.warning(f"PositionTracker: cannot close unknown trade_id {trade_id}")
@@ -373,103 +386,108 @@ class PositionTracker:
         is_session_end: bool = False,
         is_square_off: bool = False,
     ) -> List[PaperTrade]:
-        """Evaluate all open positions against ``snapshot`` for exit triggers.
-
-        Args:
-            snapshot: latest OHLC bar for one instrument.
-            is_session_end: True if this is the last bar of the day/session.
-            is_square_off: True if intraday square-off window has been
-                reached for this bar. Caller decides this (engine enforces
-                its own clock).
-        Returns: list of PaperTrades closed this bar, in触发-order.
-
-        Underlying vs. option bar — 2026-07-21 fix:
-
-            The previous matcher was ``p.instrument == snapshot.instrument
-            OR p.symbol == snapshot.symbol``, which meant ANY SENSEX option
-            position matched ANY SENSEX underlying bar. When the caller fed
-            the underlying's OHLC bar (e.g. SENSEX index level ~77,000),
-            the tracker interpreted the index close as the option premium
-            and fired a ``target`` exit at Rs 77,710.66, booking Rs 1.5M of
-            fictional profit on a 20-lot SENSEX PUT position that had a
-            real-world target of Rs 410.
-
-            Now: positions only match a snapshot when their instrument
-            strings are equal (strict match). If ``snapshot.instrument`` is
-            empty (the "underlying bar, no specific option" case), the
-            snapshot is used ONLY to advance ``bars_held`` — never to
-            evaluate SL/target or trail the stop.
-        """
+        """Evaluate all open positions against ``snapshot`` for exit triggers."""
         closed: List[PaperTrade] = []
-        # Strict instrument-or-symbol match — but only positions on the same
-        # instrument are *evaluated*. Same-symbol different-instrument bars
-        # (the underlying-index bar) advance bars-held only.
-        for tid, p in list(self.open_positions.items()):
-            if p.instrument == snapshot.instrument and snapshot.instrument:
-                # True match: same option contract. Full evaluation.
-                if getattr(p, "_last_seen_bar_ts", None) != snapshot.timestamp:
-                    p.bars_held += 1
-                    p._last_seen_bar_ts = snapshot.timestamp
-                exit_price, exit_reason = self._evaluate_exit(
-                    p, snapshot,
-                    is_session_end=is_session_end,
-                    is_square_off=is_square_off,
-                )
-                if exit_reason is None:
-                    if self.enable_trailing:
-                        self._maybe_advance_trailing_stop(p, snapshot.close)
-                    self.check_heartbeat(p, current_price=snapshot.close)
-                    continue
-                trade = self.close_position(tid, snapshot.timestamp, exit_price, exit_reason)
-                if trade is not None:
-                    closed.append(trade)
-                continue
-
-            if p.symbol == snapshot.symbol and not snapshot.instrument:
-                # Underlying bar (e.g. NIFTY 50 index bar) for an open option
-                # position on the same symbol. Advance bars-held only on new bars.
-                if getattr(p, "_last_seen_bar_ts", None) != snapshot.timestamp:
-                    p.bars_held += 1
-                    p._last_seen_bar_ts = snapshot.timestamp
-                # Always evaluate SL/target/trailing/square-off via the live LTP feed
-                # on EVERY bar (never evaluate against the underlying snapshot's index price).
-                exit_price, exit_reason = self._evaluate_exit_via_feed(
-                    p, snapshot, is_session_end=is_session_end,
-                    is_square_off=is_square_off,
-                )
-                if exit_reason is not None:
-                    trade = self.close_position(tid, snapshot.timestamp, exit_price, exit_reason)
+        with self._pos_lock:
+            for tid, p in list(self.open_positions.items()):
+                if p.instrument == snapshot.instrument and snapshot.instrument:
+                    if getattr(p, "_last_seen_bar_ts", None) != snapshot.timestamp:
+                        p.bars_held += 1
+                        p._last_seen_bar_ts = snapshot.timestamp
+                    exit_price, exit_reason = self._evaluate_exit(
+                        p, snapshot,
+                        is_session_end=is_session_end,
+                        is_square_off=is_square_off,
+                    )
+                    if exit_reason is None:
+                        if self.enable_trailing:
+                            self._maybe_advance_trailing_stop(p, snapshot.close)
+                        self.check_heartbeat(p, current_price=snapshot.close)
+                        continue
+                    trade = self._close_position_unlocked(tid, snapshot.timestamp, exit_price, exit_reason)
                     if trade is not None:
                         closed.append(trade)
                     continue
 
-                ltp = 0.0
-                if "/" in p.instrument:
-                    parts = p.instrument.split("/")
-                    if len(parts) == 2:
-                        try:
-                            s_ltp = float(self.fill_sim.feed.get_ltp(parts[0].strip()) or 0.0)
-                            l_ltp = float(self.fill_sim.feed.get_ltp(parts[1].strip()) or 0.0)
-                            if s_ltp > 0 or l_ltp > 0:
-                                ltp = round(max(0.0, s_ltp - l_ltp), 2)
-                        except Exception:
-                            ltp = 0.0
-                    if ltp <= 0.0:
+                if p.symbol == snapshot.symbol and not snapshot.instrument:
+                    if getattr(p, "_last_seen_bar_ts", None) != snapshot.timestamp:
+                        p.bars_held += 1
+                        p._last_seen_bar_ts = snapshot.timestamp
+                    exit_price, exit_reason = self._evaluate_exit_via_feed(
+                        p, snapshot, is_session_end=is_session_end,
+                        is_square_off=is_square_off,
+                    )
+                    if exit_reason is not None:
+                        trade = self._close_position_unlocked(tid, snapshot.timestamp, exit_price, exit_reason)
+                        if trade is not None:
+                            closed.append(trade)
+                        continue
+
+                    ltp = 0.0
+                    if "/" in p.instrument:
+                        parts = p.instrument.split("/")
+                        if len(parts) == 2:
+                            try:
+                                s_ltp = float(self.fill_sim.feed.get_ltp(parts[0].strip()) or 0.0)
+                                l_ltp = float(self.fill_sim.feed.get_ltp(parts[1].strip()) or 0.0)
+                                if s_ltp > 0 or l_ltp > 0:
+                                    ltp = round(max(0.0, s_ltp - l_ltp), 2)
+                            except Exception:
+                                ltp = 0.0
+                        if ltp <= 0.0:
+                            try:
+                                ltp = float(self.fill_sim.feed.get_ltp(p.instrument) or 0.0)
+                            except Exception:
+                                pass
+                    else:
                         try:
                             ltp = float(self.fill_sim.feed.get_ltp(p.instrument) or 0.0)
                         except Exception:
-                            pass
-                else:
-                    try:
-                        ltp = float(self.fill_sim.feed.get_ltp(p.instrument) or 0.0)
-                    except Exception:
-                        ltp = 0.0
+                            ltp = 0.0
 
-                if self.enable_trailing and ltp > 0:
-                    self._maybe_advance_trailing_stop(p, ltp)
+                    if self.enable_trailing and ltp > 0:
+                        self._maybe_advance_trailing_stop(p, ltp)
 
-                self.check_heartbeat(p, current_price=ltp)
+                    self.check_heartbeat(p, current_price=ltp)
         return closed
+
+    def _check_ltp_sl_target(
+        self, pos: Position, ltp: float
+    ) -> Tuple[float, Optional[ExitReason]]:
+        """Evaluate live LTP against stop-loss and target levels."""
+        if ltp <= 0.0:
+            return 0.0, None
+        sl = pos.stop_loss
+        tgt = pos.target
+        is_spread = "/" in pos.instrument or "SPREAD" in getattr(pos, "strategy", "").upper() or "SPREAD" in pos.instrument.upper()
+        if is_spread:
+            if tgt > 0 and ltp <= tgt:
+                return ltp, ExitReason.TARGET
+            if sl > 0 and ltp >= sl:
+                return ltp, ExitReason.STOP_LOSS
+        else:
+            is_trailing = bool(pos.breakeven_set or (pos.stop_loss >= pos.entry_price))
+            sl_reason = ExitReason.TRAILING_STOP if is_trailing else ExitReason.STOP_LOSS
+            if sl > 0 and ltp <= sl:
+                return ltp, sl_reason
+            if tgt > 0 and ltp >= tgt:
+                return ltp, ExitReason.TARGET
+        return 0.0, None
+
+    def evaluate_ltp_exit(
+        self, trade_id: str, ltp: float, ts: Optional[datetime] = None
+    ) -> Optional[PaperTrade]:
+        """Thread-safe fast-poll SL/Target check and close for a single position."""
+        with self._pos_lock:
+            pos = self.open_positions.get(trade_id)
+            if pos is None or ltp <= 0.0:
+                return None
+            exit_px, exit_reason = self._check_ltp_sl_target(pos, ltp)
+            if exit_reason is None:
+                return None
+            return self._close_position_unlocked(
+                trade_id, ts or datetime.now(IST), exit_px, exit_reason
+            )
 
     def _is_underlying_trend_intact(
         self,
@@ -737,23 +755,10 @@ class PositionTracker:
         ltp = float(ltp or 0.0)
 
         if ltp > 0:
-            if is_spread:
-                # For credit spreads (selling):
-                # Target decay: spread price fell to or below target (e.g. <= 50% or 30% of entry credit)
-                if tgt > 0 and ltp <= tgt:
-                    return ltp, ExitReason.TARGET
-                # Stop loss: spread price rose to or above stop loss threshold (e.g. >= 1.5x entry credit)
-                if sl > 0 and ltp >= sl:
-                    return ltp, ExitReason.STOP_LOSS
-            else:
-                # We have a real LTP for the option. Evaluate SL/target with it.
-                is_trailing = bool(pos.breakeven_set or (pos.stop_loss >= pos.entry_price))
-                sl_reason = ExitReason.TRAILING_STOP if is_trailing else ExitReason.STOP_LOSS
-                if sl > 0 and ltp <= sl:
-                    return ltp, sl_reason
-                if tgt > 0 and ltp >= tgt:
-                    return ltp, ExitReason.TARGET
-
+            ltp_exit_px, ltp_exit_reason = self._check_ltp_sl_target(pos, ltp)
+            if ltp_exit_reason is not None:
+                return ltp_exit_px, ltp_exit_reason
+            if not is_spread:
                 # 8-Pillar Microstructure Trade Health Evaluation (Real Threat & Real Favor)
                 if pos.trade_mode == "intraday" and getattr(self, "health_engine", None):
                     try:
@@ -893,6 +898,12 @@ class PositionTracker:
         return 0.0, None
 
     def _maybe_advance_trailing_stop(
+        self, pos: Position, current_price: float,
+    ) -> None:
+        with self._pos_lock:
+            self._maybe_advance_trailing_stop_unlocked(pos, current_price)
+
+    def _maybe_advance_trailing_stop_unlocked(
         self, pos: Position, current_price: float,
     ) -> None:
         """5-stage trailing stop — see CLAUDE.md.
@@ -1069,23 +1080,32 @@ class PositionTracker:
         # 2. Recalibrate Cost Buffer (Unified Statutory Fee Hurdle Floor)
         qty = int(getattr(pos, "quantity", 0) or 0)
         is_fin = ("FIN" in sym_root) or ("FINNIFTY" in sym_root)
+        is_tier_runner = (getattr(pos, "tier", "") or "").upper() in ("S", "B")
         cost_buffer_pts = self.get_statutory_cost_buffer(sym_root, qty, is_spread=is_spread)
         if is_spread:
             if "SENSEX" in sym_root or "BANK" in sym_root:
                 min_be_gain = 25.0
+                lock_noise_floor = 25.0
             elif is_fin:
                 min_be_gain = 18.0
+                lock_noise_floor = 18.0
             else:
                 min_be_gain = 5.0
+                lock_noise_floor = 5.0
         else:
             if "SENSEX" in sym_root:
                 min_be_gain = 20.0      # SENSEX option noise floor: need >= 20 pts gain for full breakeven
+                lock_noise_floor = 22.0
             elif "BANK" in sym_root:
                 min_be_gain = 18.0      # Bank Nifty option noise floor: need >= 18 pts gain for full breakeven
+                lock_noise_floor = 20.0
             elif is_fin:
                 min_be_gain = 16.0      # FINNIFTY option noise floor: need >= 16 pts gain for full breakeven
+                lock_noise_floor = 16.0
             else:
-                min_be_gain = 2.0       # NIFTY default: noise floor >= 2.0 pts
+                # Match NIFTY's documented 8.0 pt noise floor for Tier S/B runners while preserving legacy untiered fixtures
+                min_be_gain = 8.0 if is_tier_runner else 2.0
+                lock_noise_floor = 8.0
 
         gain_pts = current_price - pos.entry_price
 
@@ -1099,7 +1119,6 @@ class PositionTracker:
         # Weak Edge Capital Defense: If signal health has broken down or edge is failing,
         # For Tier S / Tier B runners, cut maximum risk by 50% (Half-Risk Cut) without moving SL into entry noise envelope.
         # If gain is already >= min_be_gain, or for non-Tier S/B setups, lock breakeven.
-        is_tier_runner = (getattr(pos, "tier", "") or "").upper() in ("S", "B")
         if is_weak_edge and not (pos.half_risk_set or pos.breakeven_set) and gain_pts >= (cost_buffer_pts + 1.0):
             if gain_pts >= min_be_gain or not is_tier_runner:
                 new_sl = round(pos.entry_price + cost_buffer_pts, 2)
@@ -1234,105 +1253,44 @@ class PositionTracker:
                     except Exception as e:
                         logger.error(f"on_sl_update hwm callback failed: {e}")
 
-        # Stage 3 — lock 75% profit at 2.5R
-        elif (pos.breakeven_set or progress >= 1.0) and progress >= 2.5 and pos.trailing_floor < 0.75:
-            pos.breakeven_set = True
-            pos.half_risk_set = True
-            lock = 0.75
-            new_sl = round(pos.entry_price + lock * risk_distance, 2)
-            if new_sl > pos.stop_loss:
-                old_sl = pos.stop_loss
-                pos.stop_loss = new_sl
-                pos.trailing_floor = lock
-                logger.info(
-                    f"[{pos.trade_id}] LOCK_75PCT_R (Stage 3): SL {old_sl:.2f} -> {new_sl:.2f} "
-                    f"(progress={progress:.2f}R >= 2.5R, locking +{lock * risk_distance:.2f} pts profit)"
-                )
-                if self.recorder is not None:
-                    try:
-                        self.recorder.record_open_position(pos.to_dict())
-                    except Exception as e:
-                        logger.debug(f"PositionTracker: record_open_position failed for {pos.trade_id}: {e}")
-                if self.on_sl_update:
-                    try:
-                        self.on_sl_update(pos, old_sl, new_sl, "lock_75pct", current_price, gain_pts, cost_buffer_pts)
-                    except Exception as e:
-                        logger.error(f"on_sl_update lock_75pct callback failed: {e}")
-
-        # Stage 2 — lock 65% profit at 1.75R
-        elif (pos.breakeven_set or progress >= 1.0) and progress >= 1.75 and pos.trailing_floor < 0.65:
-            pos.breakeven_set = True
-            pos.half_risk_set = True
-            lock = 0.65
-            new_sl = round(pos.entry_price + lock * risk_distance, 2)
-            if new_sl > pos.stop_loss:
-                old_sl = pos.stop_loss
-                pos.stop_loss = new_sl
-                pos.trailing_floor = lock
-                logger.info(
-                    f"[{pos.trade_id}] LOCK_65PCT_R (Stage 2): SL {old_sl:.2f} -> {new_sl:.2f} "
-                    f"(progress={progress:.2f}R >= 1.75R, locking +{lock * risk_distance:.2f} pts profit)"
-                )
-                if self.recorder is not None:
-                    try:
-                        self.recorder.record_open_position(pos.to_dict())
-                    except Exception as e:
-                        logger.debug(f"PositionTracker: record_open_position failed for {pos.trade_id}: {e}")
-                if self.on_sl_update:
-                    try:
-                        self.on_sl_update(pos, old_sl, new_sl, "lock_65pct", current_price, gain_pts, cost_buffer_pts)
-                    except Exception as e:
-                        logger.error(f"on_sl_update lock_65pct callback failed: {e}")
-
-        # Stage 1 — lock 50% profit at 1.0R
-        elif (pos.breakeven_set or progress >= 1.0) and progress >= 1.0 and pos.trailing_floor < 0.50:
-            pos.breakeven_set = True
-            pos.half_risk_set = True
-            lock = 0.50
-            new_sl = round(pos.entry_price + lock * risk_distance, 2)
-            if new_sl > pos.stop_loss:
-                old_sl = pos.stop_loss
-                pos.stop_loss = new_sl
-                pos.trailing_floor = lock
-                logger.info(
-                    f"[{pos.trade_id}] LOCK_50PCT_R (Stage 1): SL {old_sl:.2f} -> {new_sl:.2f} "
-                    f"(progress={progress:.2f}R >= 1.0R, locking +{lock * risk_distance:.2f} pts profit)"
-                )
-                if self.recorder is not None:
-                    try:
-                        self.recorder.record_open_position(pos.to_dict())
-                    except Exception as e:
-                        logger.debug(f"PositionTracker: record_open_position failed for {pos.trade_id}: {e}")
-                if self.on_sl_update:
-                    try:
-                        self.on_sl_update(pos, old_sl, new_sl, "lock_50pct", current_price, gain_pts, cost_buffer_pts)
-                    except Exception as e:
-                        logger.error(f"on_sl_update lock_50pct callback failed: {e}")
-
-        # Stage 0.5 — lock 35% profit at 0.65R (bridges the 0.4R to 1.0R dead zone)
-        elif (pos.breakeven_set or progress >= 0.65) and progress >= 0.65 and pos.trailing_floor < 0.35:
-            pos.breakeven_set = True
-            pos.half_risk_set = True
-            lock = 0.35
-            new_sl = round(pos.entry_price + lock * risk_distance, 2)
-            if new_sl > pos.stop_loss:
-                old_sl = pos.stop_loss
-                pos.stop_loss = new_sl
-                pos.trailing_floor = lock
-                logger.info(
-                    f"[{pos.trade_id}] LOCK_35PCT_R (Stage 0.5): SL {old_sl:.2f} -> {new_sl:.2f} "
-                    f"(progress={progress:.2f}R >= 0.65R, locking +{lock * risk_distance:.2f} pts profit)"
-                )
-                if self.recorder is not None:
-                    try:
-                        self.recorder.record_open_position(pos.to_dict())
-                    except Exception as e:
-                        logger.debug(f"PositionTracker: record_open_position failed for {pos.trade_id}: {e}")
-                if self.on_sl_update:
-                    try:
-                        self.on_sl_update(pos, old_sl, new_sl, "lock_35pct", current_price, gain_pts, cost_buffer_pts)
-                    except Exception as e:
-                        logger.error(f"on_sl_update lock_35pct callback failed: {e}")
+        # Stages 3 -> 2 -> 1 -> 0.5 progressive R-locks
+        else:
+            for req_prog, lock, cb_stage, log_stage in (
+                (2.5, 0.75, "lock_75pct", "LOCK_75PCT_R (Stage 3)"),
+                (1.75, 0.65, "lock_65pct", "LOCK_65PCT_R (Stage 2)"),
+                (1.0, 0.50, "lock_50pct", "LOCK_50PCT_R (Stage 1)"),
+                (0.65, 0.35, "lock_35pct", "LOCK_35PCT_R (Stage 0.5)"),
+            ):
+                min_cond = pos.breakeven_set or (progress >= (1.0 if req_prog >= 1.0 else 0.65))
+                if not (min_cond and progress >= req_prog and pos.trailing_floor < lock):
+                    continue
+                new_sl = round(pos.entry_price + lock * risk_distance, 2)
+                if pos.target > pos.entry_price:
+                    new_sl = min(new_sl, round(pos.target - 0.05, 2))
+                # Preserve the 1-minute option noise cushion below current price for Tier S/B runners
+                if is_tier_runner and (current_price - new_sl) < lock_noise_floor:
+                    continue
+                pos.breakeven_set = True
+                pos.half_risk_set = True
+                if new_sl > pos.stop_loss:
+                    old_sl = pos.stop_loss
+                    pos.stop_loss = new_sl
+                    pos.trailing_floor = lock
+                    logger.info(
+                        f"[{pos.trade_id}] {log_stage}: SL {old_sl:.2f} -> {new_sl:.2f} "
+                        f"(progress={progress:.2f}R >= {req_prog}R, locking +{lock * risk_distance:.2f} pts profit)"
+                    )
+                    if self.recorder is not None:
+                        try:
+                            self.recorder.record_open_position(pos.to_dict())
+                        except Exception as e:
+                            logger.debug(f"PositionTracker: record_open_position failed for {pos.trade_id}: {e}")
+                    if self.on_sl_update:
+                        try:
+                            self.on_sl_update(pos, old_sl, new_sl, cb_stage, current_price, gain_pts, cost_buffer_pts)
+                        except Exception as e:
+                            logger.error(f"on_sl_update {cb_stage} callback failed: {e}")
+                break
 
     @staticmethod
     def _get_elapsed_seconds(entry_time_val, ref_time=None) -> float:

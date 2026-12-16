@@ -318,6 +318,11 @@ class PaperTradeEngine:
         return trade_id
 
     # ------------------------------------------------------------------
+    def record_closed_trade(self, trade: PaperTrade) -> None:
+        """Record a closed PaperTrade into metrics and persistent stores."""
+        self.metrics.record_close(trade)
+        self.recorder.record_trade(trade)
+
     def process_bar(
         self,
         snapshot: TradeSnapshot,
@@ -331,8 +336,7 @@ class PaperTradeEngine:
             is_square_off=is_square_off,
         )
         for trade in closed:
-            self.metrics.record_close(trade)
-            self.recorder.record_trade(trade)
+            self.record_closed_trade(trade)
         return closed
 
     # ------------------------------------------------------------------

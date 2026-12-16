@@ -2,8 +2,8 @@
 
 **Tracking Period:** December 2026  
 **Initial Base Capital:** Rs 100,000  
-**Current Realized Net P&L:** **🟢 +Rs 705.28 (+0.71%)**  
-**Last Updated:** 2026-12-15 16:00:03 IST  
+**Current Realized Net P&L:** **🟢 +Rs 815.25 (+0.82%)**  
+**Last Updated:** 2026-12-16 18:02:15 IST  
 
 > [!IMPORTANT]
 > **Strict Capital Segregation Enforced (GEMINI.md §7)**:  
@@ -16,11 +16,11 @@
 
 | Metric | Value | Benchmark / Target | Status |
 | :--- | :---: | :---: | :---: |
-| **Operational Live Net P&L** | **+Rs 705.28** | +Rs 5,000 / month | 🟢 |
-| **Operational Return %** | **+0.71%** | +30.0% / month | Active |
-| **Operational Equity** | **Rs 100,705.28** | Base Rs 100,000 | Capital Protected |
-| **Total Live Trades** | **3** | High-Conviction Tiers Only | Tracked |
-| **Live Win Rate** | **100.0%** (3W / 0L) | > 55.0% | ✅ Above Target |
+| **Operational Live Net P&L** | **+Rs 815.25** | +Rs 5,000 / month | 🟢 |
+| **Operational Return %** | **+0.82%** | +30.0% / month | Active |
+| **Operational Equity** | **Rs 100,815.25** | Base Rs 100,000 | Capital Protected |
+| **Total Live Trades** | **6** | High-Conviction Tiers Only | Tracked |
+| **Live Win Rate** | **66.7%** (4W / 2L) | > 55.0% | ✅ Above Target |
 | **Live Max Drawdown** | **0.00%** | < 5.00% | Zero Capital Impairment |
 
 ---
@@ -47,6 +47,7 @@
 | **2026-12-10** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,705 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-14** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,705 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-15** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,705 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
+| **2026-12-16** | 3 | 1W / 2L | 33% | **🟢 +Rs 110.0** | +0.11% | Rs 100,815 | Intraday session: Live 3T (1W/2L, Rs +109.97) | Sandbox 1T (0W/1L, Rs -1032.42; BN 945006 reclassified to Tier C) |
 
 ---
 
@@ -58,9 +59,9 @@
 
 | Metric | Sandbox Value | Operational Live Capital Impact | Status |
 | :--- | :---: | :---: | :---: |
-| **Total Sandbox Trades** | **40** | 0 Live Orders Sent | Quarantined |
-| **Sandbox Win Rate** | **35.0%** (14W / 26L) | N/A | Telemetry Only |
-| **Sandbox Net P&L** | **Rs -11,769.78** | **Rs 0.00 (Zero Capital Bleed)** | Protected |
+| **Total Sandbox Trades** | **41** | 0 Live Orders Sent | Quarantined |
+| **Sandbox Win Rate** | **34.1%** (14W / 27L) | N/A | Telemetry Only |
+| **Sandbox Net P&L** | **Rs -12,802.20** | **Rs 0.00 (Zero Capital Bleed)** | Protected |
 
 ### Sandbox Daily Breakdown
 
@@ -84,6 +85,7 @@
 | **2026-12-10** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-14** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-15** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
+| **2026-12-16** | 1 | 0W / 1L | 0% | **🔴 -Rs 1,032.4** | Intraday session: Live 3T (1W/2L, Rs +109.97) | Sandbox 1T (0W/1L, Rs -1032.42; BN 945006 reclassified to Tier C) |
 
 ---
 
@@ -91,9 +93,9 @@
 
 | Population | Trades | Wins | Losses | Win Rate | Net P&L | Capital Impact |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Operational Live (Tier S, A, B)** | 3 | 3 | 0 | 100.0% | **+Rs 705.28** | **Realized to Equity** |
-| **Sandbox Telemetry (Tier C)** | 40 | 14 | 26 | 35.0% | Rs -11,769.78 | **Rs 0.00 (Segregated)** |
-| **Total Ledger Population** | 43 | 17 | 26 | 39.5% | Rs -11,064.50 | — |
+| **Operational Live (Tier S, A, B)** | 6 | 4 | 2 | 66.7% | **+Rs 815.25** | **Realized to Equity** |
+| **Sandbox Telemetry (Tier C)** | 41 | 14 | 27 | 34.1% | Rs -12,802.20 | **Rs 0.00 (Segregated)** |
+| **Total Ledger Population** | 47 | 18 | 29 | 38.3% | Rs -11,986.95 | — |
 
 ---
 

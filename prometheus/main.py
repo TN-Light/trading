@@ -2444,7 +2444,7 @@ class Prometheus:
                     if pa_sig is not None:
                         # 2. Classify Institutional Signal Tier (S, A, B, C, D) BEFORE Target Calibration
                         from prometheus.signals.tier_classifier import classify_signal_tier
-                        tier_info = classify_signal_tier(pa_sig)
+                        tier_info = classify_signal_tier(pa_sig, enforce_instrument_allocation=True)
                         tier = tier_info.get("tier", "C")
                         pa_sig["tier"] = tier
                         pa_sig["tier_name"] = tier_info.get("tier_name", "")
@@ -2729,7 +2729,7 @@ class Prometheus:
                         if curr_commitment is not None:
                             cs_sig["commitment_ratio"] = curr_commitment
                         from prometheus.signals.tier_classifier import classify_signal_tier
-                        cs_tier_info = classify_signal_tier(cs_sig)
+                        cs_tier_info = classify_signal_tier(cs_sig, enforce_instrument_allocation=True)
                         cs_sig.update(cs_tier_info)
                         logger.info(
                             f"CreditSpread signal generated for {symbol}: "
@@ -5342,9 +5342,10 @@ class Prometheus:
                 return
             token_cache = getattr(ao_opts, "_token_cache", {}) or {}
             for u_key, contracts in token_cache.items():
+                base_u = str(u_key).split(":")[0]
                 for c in contracts:
                     if c.get("tradingsymbol") == tradingsymbol and c.get("symboltoken"):
-                        seg = ao_opts._exchange_for(u_key) if hasattr(ao_opts, "_exchange_for") else "NFO"
+                        seg = ao_opts._exchange_for(base_u) if hasattr(ao_opts, "_exchange_for") else "NFO"
                         self.data.subscribe_option_tokens([{
                             "exchange": seg,
                             "tradingsymbol": tradingsymbol,
@@ -5792,7 +5793,7 @@ class Prometheus:
                         # Lunch Dead Zone Gate: block Option Buying between 11:30 and 13:15 UNLESS Institutional Tier (S/A/B) or Trend Day
                         if is_lunch_dead_zone and is_buying:
                             from prometheus.signals.tier_classifier import classify_signal_tier
-                            tier_info = classify_signal_tier(refined)
+                            tier_info = classify_signal_tier(refined, enforce_instrument_allocation=True)
                             candidate_tier = tier_info.get("tier", "C")
 
                             is_trend_day = bool(refined.get("is_institutional_trend_day")) or (candidate_tier in ("S", "A", "B"))
@@ -5871,7 +5872,7 @@ class Prometheus:
                 from prometheus.signals.tier_classifier import classify_signal_tier
                 valid_candidates = []
                 for cand in candidates:
-                    tier_info = classify_signal_tier(cand)
+                    tier_info = classify_signal_tier(cand, enforce_instrument_allocation=True)
                     cand["tier"] = tier_info["tier"]
                     cand["tier_name"] = tier_info["tier_name"]
                     cand["tier_badge"] = tier_info["tier_badge"]
@@ -5983,6 +5984,10 @@ class Prometheus:
                                     shadow_trade_id = self.paper_capture.on_signal(refined)
                                     if shadow_trade_id:
                                         position = shadow_trade_id
+                                        self._subscribe_position_ws_token(
+                                            refined.get("tradingsymbol", "") or refined.get("instrument", ""),
+                                            symbol,
+                                        )
                                     logger.info(
                                         f"📝 [PAPER-LIVE-ELIGIBLE] Rank #1 ({cand_tier}) signal paper-tracked: "
                                         f"{symbol} {strat} (score={score:.1f}) -> TradeID={shadow_trade_id or 'tracked'}"
@@ -5995,6 +6000,9 @@ class Prometheus:
                                 f"directional option buying (-Rs 5,760 net empirical drag). Reserved for credit spreads. "
                                 f"Routing to Paper Engine for statistical tracking."
                             )
+                            refined["tier"] = "C"
+                            refined["tier_name"] = "DEALLOCATED_ASSET_PAPER_ONLY"
+                            refined["is_live_eligible"] = False
                             position = self._dispatch_multi_account(
                                 refined, is_intraday=True,
                                 bar_interval=bar_interval
@@ -6540,7 +6548,7 @@ class Prometheus:
                                     # Lunch Dead Zone Gate: block Option Buying between 11:30 and 13:15 UNLESS Institutional Tier (S/A/B) or Trend Day
                                     if (lunch_start_time <= current_time < lunch_end_time) and is_buying:
                                         from prometheus.signals.tier_classifier import classify_signal_tier
-                                        tier_info = classify_signal_tier(refined)
+                                        tier_info = classify_signal_tier(refined, enforce_instrument_allocation=True)
                                         candidate_tier = tier_info.get("tier", "C")
 
                                         is_trend_day = bool(refined.get("is_institutional_trend_day")) or (candidate_tier in ("S", "A", "B"))

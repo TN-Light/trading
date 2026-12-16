@@ -847,6 +847,35 @@ class PositionMonitor:
         gain_pts = price_for_trail - entry
         progress = gain_pts / max(rd, 1.0)
 
+        sym_root = (getattr(state, "symbol", "") or "").upper()
+        is_fin = ("FIN" in sym_root) or ("FINNIFTY" in sym_root)
+        is_tier_runner = (getattr(state, "tier", "") or "").upper() in ("S", "B")
+        if "SENSEX" in sym_root or "BSX" in sym_root:
+            lock_noise_floor = 22.0
+        elif "BANK" in sym_root:
+            lock_noise_floor = 20.0
+        elif is_fin:
+            lock_noise_floor = 16.0
+        else:
+            lock_noise_floor = 8.0
+
+        apply_noise_cushion = is_tier_runner and not getattr(state, "low_vix_mode", False)
+
+        def _cap_stage_sl(r_sl: float, pct_sl: float = 0.0) -> Optional[float]:
+            if pct_sl > 0:
+                if apply_noise_cushion:
+                    max_safe = round(price_for_trail - lock_noise_floor, 2)
+                    pct_sl = min(pct_sl, max_safe) if max_safe > entry else 0.0
+                cand = round(max(pct_sl, r_sl), 2)
+            else:
+                cand = round(r_sl, 2)
+            cand = min(cand, round(price_for_trail - 0.5, 2))
+            if state.target > entry and cand >= state.target:
+                return None
+            if apply_noise_cushion and (price_for_trail - cand) < lock_noise_floor:
+                return None
+            return cand
+
         # Trigger thresholds for higher stages
         s3_pct = 1.22 if state.low_vix_mode else 1.32
         lock3_pct = 1.18 if state.low_vix_mode else 1.24
@@ -860,6 +889,7 @@ class PositionMonitor:
         s05_trigger = entry + rd * 0.65
 
         # ── Sequential Top-Down Evaluation (Stage 4 -> Stage 3 -> Stage 2 -> Stage 1 -> Stage 0.5 -> Stage 0) ──
+        stage_handled = False
         if progress >= 3.5 or (state.trailing_stage3 and progress >= 2.5 and price_for_trail >= state.premium_hwm):
             # Stage 4: Dynamic trail with high-water mark (floor never below Stage 3 +0.75R lock)
             state.breakeven_set = True
@@ -875,6 +905,8 @@ class PositionMonitor:
             trail_offset = (state.premium_hwm - entry) * trail_mult
             dynamic_sl = round(state.premium_hwm - trail_offset, 2)
             new_sl = min(round(price_for_trail - 0.5, 2), max(floor_sl, dynamic_sl))
+            if state.target > entry:
+                new_sl = min(new_sl, round(state.target - 0.05, 2))
             if new_sl > state.current_sl:
                 state.current_sl = new_sl
                 stage_changed = True
@@ -882,78 +914,84 @@ class PositionMonitor:
                     f"[TRAIL] {state.position_id} Stage 4 DYNAMIC (mult={trail_mult:.2f}): "
                     f"SL {old_sl:.2f} -> {new_sl:.2f} (HWM={state.premium_hwm:.2f})"
                 )
+            stage_handled = True
 
-        elif not state.trailing_stage3 and (price_for_trail >= s3_trigger or progress >= 2.0):
+        if not stage_handled and not state.trailing_stage3 and (price_for_trail >= s3_trigger or progress >= 2.0):
             # Stage 3: Lock +0.75R profit at >= 2.0R gain
-            state.breakeven_set = True
-            state.half_risk_set = True
-            state.trailing_stage0_5 = True
-            state.trailing_activated = True
-            state.trailing_stage2 = True
-            state.trailing_stage3 = True
             pct_sl = round(entry * lock3_pct, 2) if price_for_trail >= (entry * s3_pct) else 0.0
-            new_sl = round(max(pct_sl, entry + rd * 0.75), 2)
-            new_sl = min(new_sl, round(price_for_trail - 0.5, 2))
-            if new_sl > state.current_sl:
-                state.current_sl = new_sl
-                stage_changed = True
-                logger.info(
-                    f"[TRAIL] {state.position_id} Stage 3 RUNNER (+0.75R Lock): "
-                    f"SL {old_sl:.2f} -> {new_sl:.2f}, HWM={price_for_trail:.2f}"
-                )
+            new_sl = _cap_stage_sl(entry + rd * 0.75, pct_sl)
+            if new_sl is not None:
+                state.breakeven_set = True
+                state.half_risk_set = True
+                state.trailing_stage0_5 = True
+                state.trailing_activated = True
+                state.trailing_stage2 = True
+                state.trailing_stage3 = True
+                if new_sl > state.current_sl:
+                    state.current_sl = new_sl
+                    stage_changed = True
+                    logger.info(
+                        f"[TRAIL] {state.position_id} Stage 3 RUNNER (+0.75R Lock): "
+                        f"SL {old_sl:.2f} -> {new_sl:.2f}, HWM={price_for_trail:.2f}"
+                    )
+                stage_handled = True
 
-        elif not state.trailing_stage2 and (price_for_trail >= s2_trigger or progress >= 1.5):
+        if not stage_handled and not state.trailing_stage2 and (price_for_trail >= s2_trigger or progress >= 1.5):
             # Stage 2: Lock +0.65R profit at >= 1.5R gain
-            state.breakeven_set = True
-            state.half_risk_set = True
-            state.trailing_stage0_5 = True
-            state.trailing_activated = True
-            state.trailing_stage2 = True
             pct_sl = round(entry * lock2_pct, 2) if price_for_trail >= (entry * s2_pct) else 0.0
-            new_sl = round(max(pct_sl, entry + rd * 0.65), 2)
-            new_sl = min(new_sl, round(price_for_trail - 0.5, 2))
-            if new_sl > state.current_sl:
-                state.current_sl = new_sl
-                stage_changed = True
-                logger.info(
-                    f"[TRAIL] {state.position_id} Stage 2 LOCK +0.65R: "
-                    f"SL {old_sl:.2f} -> {new_sl:.2f} (LTP={price_for_trail:.2f})"
-                )
+            new_sl = _cap_stage_sl(entry + rd * 0.65, pct_sl)
+            if new_sl is not None:
+                state.breakeven_set = True
+                state.half_risk_set = True
+                state.trailing_stage0_5 = True
+                state.trailing_activated = True
+                state.trailing_stage2 = True
+                if new_sl > state.current_sl:
+                    state.current_sl = new_sl
+                    stage_changed = True
+                    logger.info(
+                        f"[TRAIL] {state.position_id} Stage 2 LOCK +0.65R: "
+                        f"SL {old_sl:.2f} -> {new_sl:.2f} (LTP={price_for_trail:.2f})"
+                    )
+                stage_handled = True
 
-        elif not state.trailing_activated and (price_for_trail >= s1_trigger or progress >= 1.0):
+        if not stage_handled and not state.trailing_activated and (price_for_trail >= s1_trigger or progress >= 1.0):
             # Stage 1: Lock +0.50R profit at >= 1.0R gain
-            state.breakeven_set = True
-            state.half_risk_set = True
-            state.trailing_stage0_5 = True
-            state.trailing_activated = True
             lock_pct = 1.08
             lock_r = 0.20 if state.low_vix_mode else 0.50
             pct_sl = round(entry * lock_pct, 2) if (state.low_vix_mode and price_for_trail >= entry * 1.14) else 0.0
-            new_sl = round(max(pct_sl, entry + rd * lock_r), 2)
-            new_sl = min(new_sl, round(price_for_trail - 0.5, 2))
-            if new_sl > state.current_sl:
-                state.current_sl = new_sl
-                stage_changed = True
-                logger.info(
-                    f"[TRAIL] {state.position_id} Stage 1 LOCK: "
-                    f"SL {old_sl:.2f} -> {new_sl:.2f} (LTP={price_for_trail:.2f})"
-                )
+            new_sl = _cap_stage_sl(entry + rd * lock_r, pct_sl)
+            if new_sl is not None:
+                state.breakeven_set = True
+                state.half_risk_set = True
+                state.trailing_stage0_5 = True
+                state.trailing_activated = True
+                if new_sl > state.current_sl:
+                    state.current_sl = new_sl
+                    stage_changed = True
+                    logger.info(
+                        f"[TRAIL] {state.position_id} Stage 1 LOCK: "
+                        f"SL {old_sl:.2f} -> {new_sl:.2f} (LTP={price_for_trail:.2f})"
+                    )
+                stage_handled = True
 
-        elif not getattr(state, "trailing_stage0_5", False) and (price_for_trail >= s05_trigger or progress >= 0.65):
+        if not stage_handled and not getattr(state, "trailing_stage0_5", False) and (price_for_trail >= s05_trigger or progress >= 0.65):
             # Stage 0.5: Lock +0.35R profit at >= 0.65R gain
-            state.breakeven_set = True
-            state.half_risk_set = True
-            state.trailing_stage0_5 = True
-            new_sl = min(round(price_for_trail - 0.5, 2), round(entry + rd * 0.35, 2))
-            if new_sl > state.current_sl:
-                state.current_sl = new_sl
-                stage_changed = True
-                logger.info(
-                    f"[TRAIL] {state.position_id} Stage 0.5 LOCK +0.35R: "
-                    f"SL {old_sl:.2f} -> {new_sl:.2f} (LTP={price_for_trail:.2f}, gain=+{gain_pts:.2f} pts >= 0.65R)"
-                )
+            new_sl = _cap_stage_sl(entry + rd * 0.35, 0.0)
+            if new_sl is not None:
+                state.breakeven_set = True
+                state.half_risk_set = True
+                state.trailing_stage0_5 = True
+                if new_sl > state.current_sl:
+                    state.current_sl = new_sl
+                    stage_changed = True
+                    logger.info(
+                        f"[TRAIL] {state.position_id} Stage 0.5 LOCK +0.35R: "
+                        f"SL {old_sl:.2f} -> {new_sl:.2f} (LTP={price_for_trail:.2f}, gain=+{gain_pts:.2f} pts >= 0.65R)"
+                    )
+                stage_handled = True
 
-        elif not state.breakeven_set:
+        if not stage_handled and not state.breakeven_set:
             # Stage 0: Progressive Ratchet (Tier C Micro-Lock / Tier S/B Noise Floor Breakeven / Half-Risk Cut)
             sym_root = (getattr(state, "symbol", "") or "").upper()
             qty = int(getattr(state, "quantity", 0) or 0)
@@ -968,7 +1006,8 @@ class PositionMonitor:
                 min_be_gain = 16.0      # FINNIFTY option noise floor: need >= 16 pts gain for full breakeven
             else:
                 cost_buffer_pts = 2.00 if (qty <= 75 or qty in (25, 1)) else 1.20
-                min_be_gain = 2.0       # NIFTY default: noise floor >= 2.0 pts
+                is_tier_r = (getattr(state, "tier", "") or "").upper() in ("S", "B")
+                min_be_gain = 8.0 if is_tier_r else 2.0  # NIFTY option noise floor: >= 8.0 pts for Tier S/B runners
 
             if getattr(state, "low_vix_mode", False):
                 cost_buffer_pts = max(cost_buffer_pts, entry * 0.015)

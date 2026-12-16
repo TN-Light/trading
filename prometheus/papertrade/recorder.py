@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List
@@ -73,12 +74,14 @@ class TradeRecorder:
     ):
         self.sqlite_path = str(sqlite_path) if sqlite_path else None
         self.csv_path = str(csv_path) if csv_path else None
+        self._lock = threading.RLock()
         self._db: Optional[sqlite3.Connection] = None
         if self.sqlite_path:
             Path(self.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(self.sqlite_path, check_same_thread=False)
             self._db.row_factory = sqlite3.Row
-            self._create_schema()
+            with self._lock:
+                self._create_schema()
         if self.csv_path:
             Path(self.csv_path).parent.mkdir(parents=True, exist_ok=True)
             # Create header if file doesn't exist yet
@@ -188,25 +191,27 @@ class TradeRecorder:
 
         if self._db is not None:
             cols = TRADE_COLUMNS
-            try:
-                self._db.execute(
-                    "INSERT OR REPLACE INTO paper_trades ({cols}) VALUES ({ph})".format(
-                        cols=",".join(cols),
-                        ph=",".join(["?"] * len(cols)),
-                    ),
-                    [d.get(c, "" if c == "exit_reason" else 0) for c in cols],
-                )
-                self._db.commit()
-            except Exception as e:
-                logger.error(f"TradeRecorder: SQLite insert failed for {trade.trade_id}: {e}")
+            with self._lock:
+                try:
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO paper_trades ({cols}) VALUES ({ph})".format(
+                            cols=",".join(cols),
+                            ph=",".join(["?"] * len(cols)),
+                        ),
+                        [d.get(c, "" if c == "exit_reason" else 0) for c in cols],
+                    )
+                    self._db.commit()
+                except Exception as e:
+                    logger.error(f"TradeRecorder: SQLite insert failed for {trade.trade_id}: {e}")
 
         if self.csv_path:
-            try:
-                with open(self.csv_path, "a", newline="") as f:
-                    writer = csv.writer(f)
-                    writer.writerow([d.get(c, "") for c in TRADE_COLUMNS])
-            except Exception as e:
-                logger.error(f"TradeRecorder: CSV append failed for {trade.trade_id}: {e}")
+            with self._lock:
+                try:
+                    with open(self.csv_path, "a", newline="") as f:
+                        writer = csv.writer(f)
+                        writer.writerow([d.get(c, "") for c in TRADE_COLUMNS])
+                except Exception as e:
+                    logger.error(f"TradeRecorder: CSV append failed for {trade.trade_id}: {e}")
 
     # ------------------------------------------------------------------
     def record_stats_snapshot(self, stats: TradeStats) -> None:
@@ -221,25 +226,26 @@ class TradeRecorder:
         snapshot_json = json.dumps(stats.to_dict(), default=str)
 
         if self._db is not None:
-            try:
-                self._db.execute(
-                    """INSERT INTO paper_stats_snapshots
-                       (captured_at, total_trades, winning_trades, losing_trades,
-                        open_positions, total_pnl, win_rate, profit_factor,
-                        expectancy, max_drawdown_pnl, max_drawdown_pct,
-                        avg_holding_duration_seconds, exit_reason_counts, snapshot_json)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (captured, stats.total_trades, stats.winning_trades,
-                     stats.losing_trades, stats.open_positions, stats.total_pnl,
-                     stats.win_rate, stats.profit_factor, stats.expectancy,
-                     stats.max_drawdown_pnl, stats.max_drawdown_pct,
-                     stats.avg_holding_duration_seconds,
-                     json.dumps(stats.exit_reason_counts, default=str),
-                     snapshot_json),
-                )
-                self._db.commit()
-            except Exception as e:
-                logger.error(f"TradeRecorder: stats snapshot failed: {e}")
+            with self._lock:
+                try:
+                    self._db.execute(
+                        """INSERT INTO paper_stats_snapshots
+                           (captured_at, total_trades, winning_trades, losing_trades,
+                            open_positions, total_pnl, win_rate, profit_factor,
+                            expectancy, max_drawdown_pnl, max_drawdown_pct,
+                            avg_holding_duration_seconds, exit_reason_counts, snapshot_json)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (captured, stats.total_trades, stats.winning_trades,
+                         stats.losing_trades, stats.open_positions, stats.total_pnl,
+                         stats.win_rate, stats.profit_factor, stats.expectancy,
+                         stats.max_drawdown_pnl, stats.max_drawdown_pct,
+                         stats.avg_holding_duration_seconds,
+                         json.dumps(stats.exit_reason_counts, default=str),
+                         snapshot_json),
+                    )
+                    self._db.commit()
+                except Exception as e:
+                    logger.error(f"TradeRecorder: stats snapshot failed: {e}")
 
     # ------------------------------------------------------------------
     def load_previously_closed_trades(self) -> List[PaperTrade]:
@@ -257,7 +263,9 @@ class TradeRecorder:
         trades: List[PaperTrade] = []
         if self._db is None:
             return trades
-        for row in self._db.execute("SELECT * FROM paper_trades"):
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM paper_trades").fetchall()
+        for row in rows:
             d = dict(row)
             try:
                 trades.append(PaperTrade(
@@ -289,9 +297,10 @@ class TradeRecorder:
         return trades
 
     def close(self) -> None:
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     # ------------------------------------------------------------------
     # Bug C.2 (2026-07-25 audit): open-position persistence
@@ -397,53 +406,54 @@ class TradeRecorder:
             "commitment_ratio", "net_gex", "zgl", "tier",
             "entry_spot", "atr", "target_gain_pts", "is_short_gamma_squeeze", "gex_regime", "initial_sl", "initial_risk_distance", "half_risk_set",
         ]
-        try:
-            self._db.execute(
-                "INSERT OR REPLACE INTO paper_open_positions ({cols}) VALUES ({ph})".format(
-                    cols=",".join(cols),
-                    ph=",".join(["?"] * len(cols)),
-                ),
-                [
-                    position_dict.get("trade_id"),
-                    position_dict.get("symbol"),
-                    position_dict.get("instrument"),
-                    position_dict.get("underlying"),
-                    position_dict.get("direction"),
-                    int(position_dict.get("quantity") or 0),
-                    float(position_dict.get("entry_price") or 0),
-                    position_dict.get("entry_time"),
-                    float(position_dict.get("stop_loss") or 0),
-                    float(position_dict.get("target") or 0),
-                    int(position_dict.get("max_bars") or 0),
-                    int(position_dict.get("bars_held") or 0),
-                    str(position_dict.get("max_bars_allowed") or ""),
-                    int(bool(position_dict.get("breakeven_set"))),
-                    float(position_dict.get("trailing_floor") or 0),
-                    float(position_dict.get("high_water_mark") or 0),
-                    position_dict.get("strategy") or "",
-                    float(position_dict.get("signal_score") or 0),
-                    float(position_dict.get("signal_confidence") or 0),
-                    position_dict.get("trade_mode") or "intraday",
-                    position_dict.get("commitment_ratio"),
-                    position_dict.get("net_gex"),
-                    position_dict.get("zgl"),
-                    position_dict.get("tier") or "",
-                    float(position_dict.get("entry_spot") or 0.0),
-                    float(position_dict.get("atr") or 0.0),
-                    float(position_dict.get("target_gain_pts") or 0.0),
-                    int(position_dict.get("is_short_gamma_squeeze") or 0),
-                    str(position_dict.get("gex_regime") or "NEUTRAL"),
-                    float(position_dict.get("initial_sl") or 0.0),
-                    float(position_dict.get("initial_risk_distance") or 0.0),
-                    int(bool(position_dict.get("half_risk_set"))),
-                ],
-            )
-            self._db.commit()
-        except Exception as e:
-            logger.error(
-                f"TradeRecorder: open-position insert failed for "
-                f"{position_dict.get('trade_id')}: {e}"
-            )
+        with self._lock:
+            try:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO paper_open_positions ({cols}) VALUES ({ph})".format(
+                        cols=",".join(cols),
+                        ph=",".join(["?"] * len(cols)),
+                    ),
+                    [
+                        position_dict.get("trade_id"),
+                        position_dict.get("symbol"),
+                        position_dict.get("instrument"),
+                        position_dict.get("underlying"),
+                        position_dict.get("direction"),
+                        int(position_dict.get("quantity") or 0),
+                        float(position_dict.get("entry_price") or 0),
+                        position_dict.get("entry_time"),
+                        float(position_dict.get("stop_loss") or 0),
+                        float(position_dict.get("target") or 0),
+                        int(position_dict.get("max_bars") or 0),
+                        int(position_dict.get("bars_held") or 0),
+                        str(position_dict.get("max_bars_allowed") or ""),
+                        int(bool(position_dict.get("breakeven_set"))),
+                        float(position_dict.get("trailing_floor") or 0),
+                        float(position_dict.get("high_water_mark") or 0),
+                        position_dict.get("strategy") or "",
+                        float(position_dict.get("signal_score") or 0),
+                        float(position_dict.get("signal_confidence") or 0),
+                        position_dict.get("trade_mode") or "intraday",
+                        position_dict.get("commitment_ratio"),
+                        position_dict.get("net_gex"),
+                        position_dict.get("zgl"),
+                        position_dict.get("tier") or "",
+                        float(position_dict.get("entry_spot") or 0.0),
+                        float(position_dict.get("atr") or 0.0),
+                        float(position_dict.get("target_gain_pts") or 0.0),
+                        int(position_dict.get("is_short_gamma_squeeze") or 0),
+                        str(position_dict.get("gex_regime") or "NEUTRAL"),
+                        float(position_dict.get("initial_sl") or 0.0),
+                        float(position_dict.get("initial_risk_distance") or 0.0),
+                        int(bool(position_dict.get("half_risk_set"))),
+                    ],
+                )
+                self._db.commit()
+            except Exception as e:
+                logger.error(
+                    f"TradeRecorder: open-position insert failed for "
+                    f"{position_dict.get('trade_id')}: {e}"
+                )
 
     def delete_open_position(self, trade_id: str) -> None:
         """Remove a row from ``paper_open_positions`` on close.
@@ -454,16 +464,17 @@ class TradeRecorder:
         """
         if self._db is None:
             return
-        try:
-            self._db.execute(
-                "DELETE FROM paper_open_positions WHERE trade_id = ?",
-                (trade_id,),
-            )
-            self._db.commit()
-        except Exception as e:
-            logger.error(
-                f"TradeRecorder: open-position delete failed for {trade_id}: {e}"
-            )
+        with self._lock:
+            try:
+                self._db.execute(
+                    "DELETE FROM paper_open_positions WHERE trade_id = ?",
+                    (trade_id,),
+                )
+                self._db.commit()
+            except Exception as e:
+                logger.error(
+                    f"TradeRecorder: open-position delete failed for {trade_id}: {e}"
+                )
 
     def load_open_positions(self) -> List[dict]:
         """Read every row from ``paper_open_positions``.
@@ -475,15 +486,16 @@ class TradeRecorder:
         """
         if self._db is None:
             return []
-        try:
-            self._create_open_positions_schema()
-            rows = self._db.execute(
-                "SELECT * FROM paper_open_positions"
-            ).fetchall()
-            return [dict(r) for r in rows]
-        except Exception as e:
-            logger.error(f"TradeRecorder: load_open_positions failed: {e}")
-            return []
+        with self._lock:
+            try:
+                self._create_open_positions_schema()
+                rows = self._db.execute(
+                    "SELECT * FROM paper_open_positions"
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except Exception as e:
+                logger.error(f"TradeRecorder: load_open_positions failed: {e}")
+                return []
 
     # ------------------------------------------------------------------
     # Post-Exit Signal Tracking Attribution Persistence
@@ -533,72 +545,74 @@ class TradeRecorder:
         """Insert or update post-exit attribution record in SQLite."""
         if self._db is None:
             return
-        try:
-            self._create_post_exit_schema()
-            cols = [
-                "trade_id", "symbol", "instrument", "underlying", "direction", "tier",
-                "entry_price", "exit_price", "exit_reason", "exit_time", "target", "stop_loss",
-                "entry_spot", "price_t5m", "price_t15m", "price_t30m", "price_t60m", "price_eod",
-                "post_exit_mfe", "post_exit_mae", "target_reclaimed", "entry_reclaimed",
-                "is_premature_shakeout", "alpha_left_pts", "drawdown_saved_pts",
-                "holding_duration_seconds", "status", "updated_at", "is_short_gamma_squeeze", "gex_regime"
-            ]
-            placeholders = ",".join(["?"] * len(cols))
-            col_str = ",".join(cols)
-            now_iso = datetime.now().isoformat()
-            vals = [
-                data.get("trade_id"),
-                data.get("symbol"),
-                data.get("instrument"),
-                data.get("underlying"),
-                data.get("direction"),
-                data.get("tier"),
-                data.get("entry_price"),
-                data.get("exit_price"),
-                data.get("exit_reason"),
-                data.get("exit_time"),
-                data.get("target"),
-                data.get("stop_loss"),
-                data.get("entry_spot", 0.0),
-                data.get("price_t5m"),
-                data.get("price_t15m"),
-                data.get("price_t30m"),
-                data.get("price_t60m"),
-                data.get("price_eod"),
-                data.get("post_exit_mfe"),
-                data.get("post_exit_mae"),
-                1 if data.get("target_reclaimed") else 0,
-                1 if data.get("entry_reclaimed") else 0,
-                1 if data.get("is_premature_shakeout") else 0,
-                data.get("alpha_left_pts", 0.0),
-                data.get("drawdown_saved_pts", 0.0),
-                data.get("holding_duration_seconds", 0),
-                data.get("status", "WATCHING"),
-                now_iso,
-                int(data.get("is_short_gamma_squeeze") or 0),
-                str(data.get("gex_regime") or "NEUTRAL"),
-            ]
-            self._db.execute(
-                f"INSERT OR REPLACE INTO post_exit_attribution ({col_str}) VALUES ({placeholders})",
-                vals
-            )
-            self._db.commit()
-        except Exception as e:
-            logger.error(f"TradeRecorder: record_post_exit_observation failed for {data.get('trade_id')}: {e}")
+        with self._lock:
+            try:
+                self._create_post_exit_schema()
+                cols = [
+                    "trade_id", "symbol", "instrument", "underlying", "direction", "tier",
+                    "entry_price", "exit_price", "exit_reason", "exit_time", "target", "stop_loss",
+                    "entry_spot", "price_t5m", "price_t15m", "price_t30m", "price_t60m", "price_eod",
+                    "post_exit_mfe", "post_exit_mae", "target_reclaimed", "entry_reclaimed",
+                    "is_premature_shakeout", "alpha_left_pts", "drawdown_saved_pts",
+                    "holding_duration_seconds", "status", "updated_at", "is_short_gamma_squeeze", "gex_regime"
+                ]
+                placeholders = ",".join(["?"] * len(cols))
+                col_str = ",".join(cols)
+                now_iso = datetime.now().isoformat()
+                vals = [
+                    data.get("trade_id"),
+                    data.get("symbol"),
+                    data.get("instrument"),
+                    data.get("underlying"),
+                    data.get("direction"),
+                    data.get("tier"),
+                    data.get("entry_price"),
+                    data.get("exit_price"),
+                    data.get("exit_reason"),
+                    data.get("exit_time"),
+                    data.get("target"),
+                    data.get("stop_loss"),
+                    data.get("entry_spot", 0.0),
+                    data.get("price_t5m"),
+                    data.get("price_t15m"),
+                    data.get("price_t30m"),
+                    data.get("price_t60m"),
+                    data.get("price_eod"),
+                    data.get("post_exit_mfe"),
+                    data.get("post_exit_mae"),
+                    1 if data.get("target_reclaimed") else 0,
+                    1 if data.get("entry_reclaimed") else 0,
+                    1 if data.get("is_premature_shakeout") else 0,
+                    data.get("alpha_left_pts", 0.0),
+                    data.get("drawdown_saved_pts", 0.0),
+                    data.get("holding_duration_seconds", 0),
+                    data.get("status", "WATCHING"),
+                    now_iso,
+                    int(data.get("is_short_gamma_squeeze") or 0),
+                    str(data.get("gex_regime") or "NEUTRAL"),
+                ]
+                self._db.execute(
+                    f"INSERT OR REPLACE INTO post_exit_attribution ({col_str}) VALUES ({placeholders})",
+                    vals
+                )
+                self._db.commit()
+            except Exception as e:
+                logger.error(f"TradeRecorder: record_post_exit_observation failed for {data.get('trade_id')}: {e}")
 
     def get_post_exit_observations(self, limit: int = 100) -> List[dict]:
         """Fetch historical post-exit observations from SQLite."""
         if self._db is None:
             return []
-        try:
-            self._create_post_exit_schema()
-            rows = self._db.execute(
-                "SELECT * FROM post_exit_attribution ORDER BY recorded_at DESC LIMIT ?",
-                (limit,)
-            ).fetchall()
-            return [dict(r) for r in rows]
-        except Exception as e:
-            logger.error(f"TradeRecorder: get_post_exit_observations failed: {e}")
-            return []
+        with self._lock:
+            try:
+                self._create_post_exit_schema()
+                rows = self._db.execute(
+                    "SELECT * FROM post_exit_attribution ORDER BY recorded_at DESC LIMIT ?",
+                    (limit,)
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except Exception as e:
+                logger.error(f"TradeRecorder: get_post_exit_observations failed: {e}")
+                return []
 
 

@@ -544,6 +544,7 @@ class LivePaperCapture:
                     f"{notif.instrument} @ hint={notif.entry_price_hint:.2f} "
                     f"id={trade_id}"
                 )
+                self._subscribe_ws_token_for_instrument(notif.instrument)
                 self._alert_position_opened(notif, trade_id)
             else:
                 # The engine logs its own detailed skip reason.
@@ -1087,9 +1088,38 @@ class LivePaperCapture:
         except Exception:
             return 0.0
 
+    def _subscribe_ws_token_for_instrument(self, tradingsymbol: str) -> None:
+        """Best-effort WebSocket token subscription for newly opened paper option contracts."""
+        try:
+            if not tradingsymbol or not self._data_engine:
+                return
+            ao_opts = getattr(self._data_engine, "angelone_options", None)
+            if not ao_opts or not hasattr(self._data_engine, "subscribe_option_tokens"):
+                return
+            token_cache = getattr(ao_opts, "_token_cache", {}) or {}
+            legs = [p.strip() for p in tradingsymbol.split("/") if p.strip()] if "/" in tradingsymbol else [tradingsymbol]
+            reqs = []
+            for leg in legs:
+                for u_key, contracts in token_cache.items():
+                    base_u = str(u_key).split(":")[0]
+                    seg = ao_opts._exchange_for(base_u) if hasattr(ao_opts, "_exchange_for") else "NFO"
+                    matched = next((c for c in contracts if c.get("tradingsymbol") == leg and c.get("symboltoken")), None)
+                    if matched:
+                        reqs.append({
+                            "exchange": seg,
+                            "tradingsymbol": leg,
+                            "symboltoken": str(matched["symboltoken"]),
+                        })
+                        break
+            if reqs:
+                self._data_engine.subscribe_option_tokens(reqs)
+        except Exception as e:
+            logger.debug(f"[PaperCapture] WS option subscribe failed for {tradingsymbol}: {e}")
+
     def poll_open_positions(self) -> None:
-        """Fast periodic poll (e.g. every 15-30s) to update LTPs, advance real-time trailing stops,
-        poll active post-exit attribution watches, and trigger 5-minute heartbeat status alerts."""
+        """Fast periodic poll (e.g. every 15-30s) to evaluate SL/Target exits on live LTPs,
+        advance real-time trailing stops, poll active post-exit attribution watches,
+        and trigger 5-minute heartbeat status alerts."""
         if not self.enabled or not self._tracker:
             return
         for tid, pos in list(self._tracker.open_positions.items()):
@@ -1098,6 +1128,13 @@ class LivePaperCapture:
 
                 if ltp > 0:
                     pos.current_price = ltp
+                    if hasattr(self._tracker, "evaluate_ltp_exit"):
+                        closed_trade = self._tracker.evaluate_ltp_exit(tid, ltp)
+                        if closed_trade is not None:
+                            if hasattr(self._engine, "record_closed_trade"):
+                                self._engine.record_closed_trade(closed_trade)
+                            self._on_trade_closed(closed_trade)
+                            continue
                     if self._tracker.enable_trailing:
                         self._tracker._maybe_advance_trailing_stop(pos, ltp)
 
