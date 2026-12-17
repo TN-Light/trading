@@ -2286,12 +2286,17 @@ class Prometheus:
                     logger.debug(f"Could not synthesize 1H bars for {symbol}: {syn_e}")
 
             # Fetch options chain / OI / GEX telemetry ONCE per symbol per scan and reuse downstream
+            try:
+                symbol_dte = float(max(0, days_to_expiry(symbol)))
+            except Exception:
+                symbol_dte = 2.0
             oi_data = None
             atm_option_vol = 0.0
             prefetched_chain = None
             prefetched_oi_res = None
             prefetched_comm_ratio = None
             prefetched_net_gex = None
+            prefetched_net_gex_cr = None
             prefetched_zgl = None
             prefetched_gamma_regime = "NEUTRAL"
             try:
@@ -2307,9 +2312,10 @@ class Prometheus:
                                 atm_option_vol = float(oi_data.get("atm_option_volume", 0.0) or 0.0)
                                 prefetched_comm_ratio = oi_data.get("commitment_ratio")
                         if hasattr(self, "gamma_engine") and self.gamma_engine:
-                            gex_pre = self.gamma_engine.calculate_gex(prefetched_chain, spot_est, symbol)
+                            gex_pre = self.gamma_engine.calculate_gex(prefetched_chain, spot_est, symbol, dte=symbol_dte)
                             if gex_pre:
                                 prefetched_net_gex = float(gex_pre.get("net_gex", 0.0) or 0.0)
+                                prefetched_net_gex_cr = gex_pre.get("net_gex_cr")
                                 prefetched_zgl = gex_pre.get("zgl")
                                 prefetched_gamma_regime = (
                                     gex_pre.get("gamma_regime")
@@ -2386,6 +2392,7 @@ class Prometheus:
                     # 1. Institutional Commitment Ratio & Net Gamma Exposure (reuse prefetched telemetry)
                     comm_ratio = prefetched_comm_ratio
                     net_gex = float(prefetched_net_gex) if prefetched_net_gex is not None else 0.0
+                    net_gex_cr = prefetched_net_gex_cr
                     zgl_val = prefetched_zgl
                     gamma_regime = prefetched_gamma_regime
                     res_oi = prefetched_oi_res
@@ -2397,8 +2404,9 @@ class Prometheus:
                                     res_oi = self.oi_analyzer.analyze(chain_data, spot_price)
                                     comm_ratio = res_oi.get("metrics", {}).get("commitment_ratio")
                                 if prefetched_net_gex is None and hasattr(self, "gamma_engine") and self.gamma_engine:
-                                    gex_res = self.gamma_engine.calculate_gex(chain_data, spot_price, symbol)
+                                    gex_res = self.gamma_engine.calculate_gex(chain_data, spot_price, symbol, dte=symbol_dte)
                                     net_gex = float(gex_res.get("net_gex", 0.0) or 0.0)
+                                    net_gex_cr = gex_res.get("net_gex_cr")
                                     zgl_val = gex_res.get("zgl")
                                     gamma_regime = gex_res.get("gamma_regime") or gex_res.get("regime", "LONG_GAMMA" if net_gex >= 0 else "SHORT_GAMMA")
                         except Exception as e:
@@ -2406,6 +2414,8 @@ class Prometheus:
 
                     pa_sig["commitment_ratio"] = comm_ratio
                     pa_sig["net_gex"] = net_gex
+                    if net_gex_cr is not None:
+                        pa_sig["net_gex_cr"] = net_gex_cr
                     pa_sig["zgl"] = zgl_val
                     pa_sig["gamma_regime"] = gamma_regime
 
@@ -2682,6 +2692,7 @@ class Prometheus:
                     )
 
                 curr_net_gex = prefetched_net_gex
+                curr_net_gex_cr = prefetched_net_gex_cr
                 curr_zgl = prefetched_zgl
                 curr_commitment = prefetched_comm_ratio
                 chain_data = prefetched_chain
@@ -2692,8 +2703,9 @@ class Prometheus:
                         if isinstance(fetched_cs_chain, pd.DataFrame) and not fetched_cs_chain.empty and spot_px > 0:
                             chain_data = fetched_cs_chain
                             if hasattr(self, "gamma_engine") and self.gamma_engine:
-                                gex_res = self.gamma_engine.calculate_gex(chain_data, spot_px, symbol)
+                                gex_res = self.gamma_engine.calculate_gex(chain_data, spot_px, symbol, dte=symbol_dte)
                                 curr_net_gex = gex_res.get("net_gex")
+                                curr_net_gex_cr = gex_res.get("net_gex_cr")
                                 curr_zgl = gex_res.get("zgl")
                             if hasattr(self, "oi_analyzer") and self.oi_analyzer:
                                 res_oi = self.oi_analyzer.analyze(chain_data, spot_px)
@@ -2718,12 +2730,15 @@ class Prometheus:
                         net_gex=curr_net_gex,
                         stopped_out_directions=stopped_set,
                         vix=self.data.get_vix(),
+                        net_gex_cr=curr_net_gex_cr,
                     )
                     if cs_sig:
                         cs_sig["strategy_type"] = "credit_spread"
                         cs_sig["signal_score"] = float(cs_sig.get("signal_score") or cs_sig.get("signal_strength", 3.5) or 3.5)
                         if curr_net_gex is not None:
                             cs_sig["net_gex"] = curr_net_gex
+                        if curr_net_gex_cr is not None:
+                            cs_sig["net_gex_cr"] = curr_net_gex_cr
                         if curr_zgl is not None:
                             cs_sig["zgl"] = curr_zgl
                         if curr_commitment is not None:

@@ -507,35 +507,58 @@ def calculate_supertrend(
     Cleaner than moving averages for trend following.
     """
     df = df.copy()
+    if df.empty:
+        df["supertrend"] = pd.Series(dtype=float)
+        df["supertrend_direction"] = pd.Series(dtype=int)
+        return df
+
     atr = calculate_atr(df, period)
 
     hl2 = (df["high"] + df["low"]) / 2
     upper_band = hl2 + multiplier * atr
     lower_band = hl2 - multiplier * atr
 
-    supertrend = pd.Series(index=df.index, dtype=float)
-    direction = pd.Series(index=df.index, dtype=int)
+    n = len(df)
+    closes = df["close"].to_numpy(dtype=float)
+    raw_up = upper_band.to_numpy(dtype=float)
+    raw_dn = lower_band.to_numpy(dtype=float)
 
-    supertrend.iloc[0] = upper_band.iloc[0]
-    direction.iloc[0] = -1
+    final_up = raw_up.copy()
+    final_dn = raw_dn.copy()
+    st_arr = np.empty(n, dtype=float)
+    dir_arr = np.empty(n, dtype=int)
 
-    for i in range(1, len(df)):
-        if df["close"].iloc[i] > upper_band.iloc[i - 1]:
-            direction.iloc[i] = 1
-        elif df["close"].iloc[i] < lower_band.iloc[i - 1]:
-            direction.iloc[i] = -1
+    st_arr[0] = raw_up[0]
+    dir_arr[0] = -1
+
+    for i in range(1, n):
+        if np.isfinite(final_up[i - 1]) and np.isfinite(raw_up[i]):
+            if raw_up[i] < final_up[i - 1] or closes[i - 1] > final_up[i - 1]:
+                final_up[i] = raw_up[i]
+            else:
+                final_up[i] = final_up[i - 1]
+
+        if np.isfinite(final_dn[i - 1]) and np.isfinite(raw_dn[i]):
+            if raw_dn[i] > final_dn[i - 1] or closes[i - 1] < final_dn[i - 1]:
+                final_dn[i] = raw_dn[i]
+            else:
+                final_dn[i] = final_dn[i - 1]
+
+        if dir_arr[i - 1] == -1:
+            if np.isfinite(final_up[i]) and closes[i] > final_up[i]:
+                dir_arr[i] = 1
+            else:
+                dir_arr[i] = -1
         else:
-            direction.iloc[i] = direction.iloc[i - 1]
+            if np.isfinite(final_dn[i]) and closes[i] < final_dn[i]:
+                dir_arr[i] = -1
+            else:
+                dir_arr[i] = 1
 
-        if direction.iloc[i] == 1:
-            supertrend.iloc[i] = max(lower_band.iloc[i],
-                                      supertrend.iloc[i-1] if direction.iloc[i-1] == 1 else lower_band.iloc[i])
-        else:
-            supertrend.iloc[i] = min(upper_band.iloc[i],
-                                      supertrend.iloc[i-1] if direction.iloc[i-1] == -1 else upper_band.iloc[i])
+        st_arr[i] = final_dn[i] if dir_arr[i] == 1 else final_up[i]
 
-    df["supertrend"] = supertrend
-    df["supertrend_direction"] = direction  # 1 = bullish, -1 = bearish
+    df["supertrend"] = pd.Series(st_arr, index=df.index, dtype=float)
+    df["supertrend_direction"] = pd.Series(dir_arr, index=df.index, dtype=int)  # 1 = bullish, -1 = bearish
 
     return df
 

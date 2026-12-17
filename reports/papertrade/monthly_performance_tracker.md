@@ -3,7 +3,7 @@
 **Tracking Period:** December 2026  
 **Initial Base Capital:** Rs 100,000  
 **Current Realized Net P&L:** **🟢 +Rs 815.25 (+0.82%)**  
-**Last Updated:** 2026-12-16 18:02:15 IST  
+**Last Updated:** 2026-12-17 16:00:03 IST  
 
 > [!IMPORTANT]
 > **Strict Capital Segregation Enforced (GEMINI.md §7)**:  
@@ -48,6 +48,7 @@
 | **2026-12-14** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,705 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-15** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,705 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-16** | 3 | 1W / 2L | 33% | **🟢 +Rs 110.0** | +0.11% | Rs 100,815 | Intraday session: Live 3T (1W/2L, Rs +109.97) | Sandbox 1T (0W/1L, Rs -1032.42; BN 945006 reclassified to Tier C) |
+| **2026-12-17** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | +0.00% | Rs 100,815 | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 
 ---
 
@@ -86,6 +87,7 @@
 | **2026-12-14** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-15** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 | **2026-12-16** | 1 | 0W / 1L | 0% | **🔴 -Rs 1,032.4** | Intraday session: Live 3T (1W/2L, Rs +109.97) | Sandbox 1T (0W/1L, Rs -1032.42; BN 945006 reclassified to Tier C) |
+| **2026-12-17** | 0 | 0W / 0L | 0% | **⚪ +Rs 0.0** | Intraday session: Live 0T (0W/0L, Rs +0.00) | Sandbox 0T (0W/0L, Rs +0.00) |
 
 ---
 

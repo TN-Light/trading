@@ -22,6 +22,7 @@ from prometheus.utils.indian_market import (
     days_to_expiry, get_expiry_date, is_weekly_expiry_day
 )
 from prometheus.execution.kite_executor import generate_tradingsymbol
+from prometheus.signals.gamma_engine import normalize_net_gex_cr
 from prometheus.signals.technical import calculate_atr, calculate_session_vwap, calculate_supertrend
 from prometheus.utils.logger import logger
 
@@ -79,6 +80,7 @@ class CreditSpreadStrategy:
         net_gex: Optional[float] = None,
         stopped_out_directions: Optional[set] = None,
         vix: Optional[float] = None,
+        net_gex_cr: Optional[float] = None,
     ) -> Optional[Dict]:
         """Evaluate if market is in a range-bound state and generate a credit spread.
 
@@ -89,8 +91,10 @@ class CreditSpreadStrategy:
             option_chain: Live AngelOneOptionChain instance for real market LTPs.
             trend: Optional trend hint string.
             df_1h: Optional 1-Hour candles for macro trend alignment.
-            net_gex: Optional dealer Net Gamma Exposure.
+            net_gex: Optional dealer Net Gamma Exposure (raw INR or Crores).
             stopped_out_directions: Optional set of (symbol, direction) tuples locked out today.
+            vix: Optional India VIX value.
+            net_gex_cr: Optional dealer Net Gamma Exposure explicitly scaled in Crores.
 
         Returns:
             Dict containing 2-leg spread details and exit thresholds, or None.
@@ -118,25 +122,27 @@ class CreditSpreadStrategy:
             )
             return None
 
-        # ── Dealer Gamma Regime Gate (Pillar GEX) ──
-        if net_gex is not None and net_gex < self.short_gamma_ban_threshold:
+        # ── Dealer Gamma Regime Gate (Pillar GEX, normalized to Crores) ──
+        gex_cr = normalize_net_gex_cr(net_gex, net_gex_cr)
+        if gex_cr is not None and gex_cr < self.short_gamma_ban_threshold:
             logger.info(
-                f"CreditSpread skipped for {symbol}: Dealer Short Gamma regime (net_gex={net_gex:.2f} < {self.short_gamma_ban_threshold}). "
+                f"CreditSpread skipped for {symbol}: Dealer Short Gamma regime "
+                f"(net_gex={gex_cr:+.2f}Cr < {self.short_gamma_ban_threshold:+.2f}Cr). "
                 f"Option selling is strictly banned in Short Gamma due to explosive trend runner risk."
             )
             return None
 
         if self.require_long_gamma:
-            if net_gex is None:
+            if gex_cr is None:
                 logger.info(
                     f"CreditSpread skipped for {symbol}: Dealer GEX telemetry unavailable. "
-                    f"Option selling strictly requires net_gex > +{self.min_net_gex:.2f} Long Gamma confirmation."
+                    f"Option selling strictly requires net_gex > +{self.min_net_gex:.2f}Cr Long Gamma confirmation."
                 )
                 return None
-            if net_gex < self.min_net_gex:
+            if gex_cr < self.min_net_gex:
                 logger.info(
-                    f"CreditSpread skipped for {symbol}: net_gex={net_gex:.2f} is below Long Gamma confirmation threshold "
-                    f"(+{self.min_net_gex:.2f}). Option selling requires confirmed dealer Long Gamma pin."
+                    f"CreditSpread skipped for {symbol}: net_gex={gex_cr:+.2f}Cr is below Long Gamma confirmation threshold "
+                    f"(+{self.min_net_gex:.2f}Cr). Option selling requires confirmed dealer Long Gamma pin."
                 )
                 return None
 

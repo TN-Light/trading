@@ -225,12 +225,13 @@ def _classify_signal_tier_core(signal: Dict[str, Any]) -> Dict[str, Any]:
         # Call Buying (LONG) breakout setups walk directly into institutional inventory dumping (Empirical 12.5% WR, -Rs 5,882 loss).
         # Therefore, Call Buying (LONG) is strictly prohibited from Tier S and Tier B live execution (gated to Tier C).
         # Conversely, Put Buying (SHORT) fading range ceilings is permitted for Tier B (Empirical 62.5% WR, +Rs 3,136 net profit).
+        from prometheus.signals.gamma_engine import normalize_net_gex_cr
+
         net_gex_val = float(signal.get("net_gex", 0.0) or signal.get("gex", 0.0) or 0.0)
-        net_gex_cr = float(
-            signal.get("net_gex_cr", 0.0) or
-            signal.get("net_gex_crores", 0.0) or
-            (net_gex_val / 1e7 if abs(net_gex_val) >= 1e6 else net_gex_val)
-        )
+        explicit_cr = signal.get("net_gex_cr")
+        if explicit_cr is None:
+            explicit_cr = signal.get("net_gex_crores")
+        net_gex_cr = float(normalize_net_gex_cr(net_gex_val, explicit_cr) or 0.0)
         gamma_reg = str(signal.get("gamma_regime", "")).upper()
         is_dealer_long_gamma = (net_gex_cr > 1.5) or (gamma_reg == "LONG_GAMMA" and net_gex_cr > 0.5)
 

@@ -25,6 +25,19 @@ def _standard_normal_pdf(x: float) -> float:
     return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
 
 
+def normalize_net_gex_cr(
+    net_gex: Optional[float],
+    net_gex_cr: Optional[float] = None,
+) -> Optional[float]:
+    """Normalize Net GEX to Crores (INR) whether caller supplies Crores or raw rupees."""
+    if net_gex_cr is not None:
+        return float(net_gex_cr)
+    if net_gex is None:
+        return None
+    val = float(net_gex)
+    return val / 1e7 if abs(val) >= 1e6 else val
+
+
 def calculate_black_scholes_gamma(
     spot: float,
     strike: float,
